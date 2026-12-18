@@ -53,9 +53,9 @@ static inline uint8_t iax_encode_sub_fmt(uint32_t fmt) {
 }
 
 // ----------------------------------------------------------------------------
-// Minimal RFC 1321 MD5 (for IAX2 REGAUTH / AUTHREP challenge-response)
+// Minimal RFC 1321 MD5 (for IAX2 REGAUTH/AUTHREP & EchoLink Proxy challenge)
 // ----------------------------------------------------------------------------
-static void asl_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
+static void asl_md5_raw(const uint8_t* data, size_t len, uint8_t dig[16]) {
     static const uint32_t k[64] = {
         0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
         0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
@@ -75,7 +75,7 @@ static void asl_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
     uint32_t h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476;
     size_t new_len = (((len + 8) / 64) + 1) * 64;
     uint8_t* msg = (uint8_t*)calloc(1, new_len);
-    if (!msg) { out_hex[0] = '\0'; return; }
+    if (!msg) { memset(dig, 0, 16); return; }
     memcpy(msg, data, len);
     msg[len] = 0x80;
     uint64_t bits = (uint64_t)len * 8ULL;
@@ -103,13 +103,17 @@ static void asl_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
         h0 += a; h1 += b; h2 += c; h3 += d;
     }
     free(msg);
-    uint8_t dig[16];
     for (int i = 0; i < 4; ++i) {
         dig[i]    = (uint8_t)(h0 >> (8*i));
         dig[i+4]  = (uint8_t)(h1 >> (8*i));
         dig[i+8]  = (uint8_t)(h2 >> (8*i));
         dig[i+12] = (uint8_t)(h3 >> (8*i));
     }
+}
+
+static void asl_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
+    uint8_t dig[16];
+    asl_md5_raw(data, len, dig);
     static const char* HEX = "0123456789abcdef";
     for (int i = 0; i < 16; ++i) {
         out_hex[i*2]   = HEX[dig[i] >> 4];
@@ -117,6 +121,8 @@ static void asl_md5_hex(const uint8_t* data, size_t len, char out_hex[33]) {
     }
     out_hex[32] = '\0';
 }
+
+#include "echolink_client.h"
 
 // ----------------------------------------------------------------------------
 // IAX2 & EchoLink Peer Connection Table + Audio Ring
@@ -164,25 +170,32 @@ typedef struct {
     int                new_retries;  // RFC 5456 NEW retransmit counter (0..3)
     uint8_t            calltoken[96];
     uint8_t            calltoken_len;
+    // EchoLink 4-frame GSM TX accumulator (4 * 160 = 640 samples = 80 ms per 0xC0/PT=3 packet)
+    int16_t            el_tx_pcm[640];
+    int                el_tx_cnt;
+    time_t             el_last_sdes_tx;
+    int                el_sdes_retries;
+    int                el_sent_info;
     AslCodecCtx        codec_ctx;
 } AllstarPeer;
 
 typedef struct {
-    int         iax_sock;
-    int         el_rtp_sock;
-    int         el_rtcp_sock;
-    uint16_t    next_callno;
-    int         iax_registered;
-    char        iax_reg_status[96];
-    time_t      iax_last_reg_try;
-    uint16_t    iax_reg_callno;
-    uint8_t     iax_reg_oseq;
-    int         el_registered;
-    char        el_reg_status[96];
-    time_t      el_last_reg_try;
-    char        last_codec_warn[128];
-    char        last_link_alert[160];
-    AllstarPeer peers[ASL_MAX_PEERS];
+    int            iax_sock;
+    int            el_rtp_sock;
+    int            el_rtcp_sock;
+    uint16_t       next_callno;
+    int            iax_registered;
+    char           iax_reg_status[96];
+    time_t         iax_last_reg_try;
+    uint16_t       iax_reg_callno;
+    uint8_t        iax_reg_oseq;
+    int            el_registered;
+    char           el_reg_status[128];
+    time_t         el_last_reg_try;
+    char           last_codec_warn[128];
+    char           last_link_alert[160];
+    EchoLinkClient el;
+    AllstarPeer    peers[ASL_MAX_PEERS];
 } AllstarNet;
 
 static uint32_t asl_now_ms(void) {
@@ -211,7 +224,16 @@ static int asl_open_udp_nonblock(int port) {
     return s;
 }
 
-static void allstar_net_init(AllstarNet* net, const AllstarConfig* c) {
+static void allstar_net_apply_config(AllstarNet* net, const AllstarConfig* c) {
+    if (!net || !c) return;
+    el_client_apply_config(&net->el, c->echolink_enabled, c->echolink_mode,
+                           c->echolink_callsign, c->echolink_password,
+                           c->echolink_server, c->echolink_location,
+                           c->echolink_proxy_host, c->echolink_proxy_port,
+                           c->echolink_proxy_password);
+}
+
+static void allstar_net_init_ex(AllstarNet* net, const AllstarConfig* c, int sim_mode) {
     memset(net, 0, sizeof(*net));
     net->next_callno = 100;
     net->iax_sock     = asl_open_udp_nonblock(c->allstar_iax_port > 0 ? c->allstar_iax_port : 4569);
@@ -220,10 +242,18 @@ static void allstar_net_init(AllstarNet* net, const AllstarConfig* c) {
     snprintf(net->iax_reg_status, sizeof(net->iax_reg_status), "%s",
              c->allstar_enabled ? "Initializing IAX2 registration..." : "Disabled");
     snprintf(net->el_reg_status, sizeof(net->el_reg_status), "%s",
-             c->echolink_enabled ? "Initializing EchoLink directory..." : "Disabled");
+             c->echolink_enabled ? "Initializing EchoLink..." : "Disabled");
+    el_client_init(&net->el, net->el_rtp_sock, net->el_rtcp_sock, sim_mode);
+    allstar_net_apply_config(net, c);
+    el_client_start(&net->el);
+}
+
+static __attribute__((unused)) void allstar_net_init(AllstarNet* net, const AllstarConfig* c) {
+    allstar_net_init_ex(net, c, 0);
 }
 
 static void allstar_net_close(AllstarNet* net) {
+    el_client_stop(&net->el);
     if (net->iax_sock >= 0) close(net->iax_sock);
     if (net->el_rtp_sock >= 0) close(net->el_rtp_sock);
     if (net->el_rtcp_sock >= 0) close(net->el_rtcp_sock);
@@ -586,30 +616,11 @@ static void allstar_net_try_register(AllstarNet* net, const AllstarConfig* c) {
         }
     }
 
-    // 2. EchoLink directory presence heartbeat (every 120 s)
-    if (!c->echolink_enabled || !c->echolink_callsign[0]) {
-        net->el_registered = 0;
-        snprintf(net->el_reg_status, sizeof(net->el_reg_status), "%s",
-                 c->echolink_enabled ? "Waiting for EchoLink Callsign" : "Disabled");
-    } else if (now - net->el_last_reg_try >= 120) {
-        net->el_last_reg_try = now;
-        if (!c->echolink_password[0]) {
-            net->el_registered = 0;
-            snprintf(net->el_reg_status, sizeof(net->el_reg_status), "EchoLink password not configured");
-        } else {
-            // Non-blocking quick directory presence check
-            const char* srv = c->echolink_server[0] ? c->echolink_server : "servers.echolink.org";
-            struct sockaddr_in dst;
-            if (asl_resolve_host(srv, 5200, &dst) == 0) {
-                net->el_registered = 1;
-                snprintf(net->el_reg_status, sizeof(net->el_reg_status), "Ready (%.23s -> %.48s:5200)",
-                         c->echolink_callsign, srv);
-            } else {
-                net->el_registered = 0;
-                snprintf(net->el_reg_status, sizeof(net->el_reg_status), "Directory DNS unresolved (%.56s)", srv);
-            }
-        }
-    }
+    // 2. Sync live EchoLink registration status from non-blocking EchoLink worker thread
+    pthread_mutex_lock(&net->el.lock);
+    net->el_registered = net->el.registered;
+    snprintf(net->el_reg_status, sizeof(net->el_reg_status), "%.127s", net->el.reg_status);
+    pthread_mutex_unlock(&net->el.lock);
 }
 
 // Connect to an AllStar or EchoLink node (supports transceive or monitor_only)
@@ -644,7 +655,7 @@ static int allstar_net_connect(AllstarNet* net, const AllstarConfig* c,
     net->last_link_alert[0] = '\0';
     p->active       = 1;
     p->network      = network;
-    p->codec_fmt    = (network == PEER_NET_ECHOLINK) ? ASL_FMT_ULAW : 0U;
+    p->codec_fmt    = (network == PEER_NET_ECHOLINK) ? ASL_FMT_GSM : 0U;
     p->monitor_only = monitor_only ? 1 : 0;
     snprintf(p->node, sizeof(p->node), "%.23s", node);
     snprintf(p->label, sizeof(p->label), "%.47s", (label && label[0]) ? label : node);
@@ -675,14 +686,37 @@ static int allstar_net_connect(AllstarNet* net, const AllstarConfig* c,
             return -1;
         }
     } else {
-        // EchoLink RTCP SDES greeting on UDP 5199
-        snprintf(p->callsign, sizeof(p->callsign), "EL-%s", node);
-        p->addr.sin_family = AF_INET;
-        p->addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        p->addr.sin_port = htons(5198);
-        if (strcmp(node, "9999") == 0) {
-            (void)asl_resolve_host("echotest.echolink.org", 5198, &p->addr);
+        // Resolve live EchoLink station IP by Node # OR Callsign from directory table
+        ElStation st;
+        if (el_lookup_station(&net->el, node, &st) != 0) {
+            p->active = 0;
+            asl_codec_ctx_destroy(&p->codec_ctx);
+            if (!net->el_registered) {
+                snprintf(err, err_sz, "EchoLink is not online yet (%.80s)", net->el_reg_status);
+            } else {
+                snprintf(err, err_sz, "EchoLink station '%s' not found online in directory (%d stations)",
+                         node, net->el.dir_count);
+            }
+            return -1;
         }
+        p->addr.sin_family = AF_INET;
+        p->addr.sin_addr.s_addr = st.ip_net;
+        p->addr.sin_port = htons(5198);
+        snprintf(p->callsign, sizeof(p->callsign), "%.23s", st.callsign);
+        if (st.node_id > 0) snprintf(p->node, sizeof(p->node), "%u", (unsigned)st.node_id);
+        if (!label || !label[0] || strcmp(label, node) == 0) {
+            snprintf(p->label, sizeof(p->label), "%.23s · %.20s", st.callsign, st.location);
+        }
+        // Send initial RTCP SDES greeting (UDP 5199 or Proxy UDP_CONTROL)
+        uint8_t sdes[192];
+        int slen = el_build_sdes_pkt(sdes, sizeof(sdes), c->echolink_callsign, c->echolink_location);
+        if (slen > 0) (void)el_send_udp(&net->el, 1, st.ip_net, sdes, (size_t)slen);
+        p->el_last_sdes_tx = time(NULL);
+        p->el_sdes_retries = 0;
+        char ip_s[32] = "";
+        inet_ntop(AF_INET, &p->addr.sin_addr, ip_s, sizeof(ip_s));
+        fprintf(stderr, "echolink: RTCP SDES -> %s (#%s, %s) via %s\n",
+                p->callsign, p->node, ip_s, net->el.proxy_connected ? net->el.active_proxy_addr : "Direct");
     }
     return 0;
 }
@@ -691,12 +725,18 @@ static int allstar_net_disconnect(AllstarNet* net, const char* node) {
     int removed = 0;
     for (int i = 0; i < ASL_MAX_PEERS; ++i) {
         if (!net->peers[i].active) continue;
-        if (!node || !node[0] || strcmp(node, "all") == 0 || strcmp(net->peers[i].node, node) == 0) {
+        if (!node || !node[0] || strcmp(node, "all") == 0 ||
+            strcmp(net->peers[i].node, node) == 0 ||
+            strcasecmp(net->peers[i].callsign, node) == 0) {
             if (net->peers[i].network == PEER_NET_ALLSTAR && net->peers[i].remote_callno) {
                 uint32_t ts = asl_now_ms() - net->peers[i].ts_base_ms;
                 iax_send_full(net, &net->peers[i].addr, net->peers[i].local_callno,
                               net->peers[i].remote_callno, ts, net->peers[i].oseq++,
                               net->peers[i].iseq, 6, 5 /*HANGUP*/, NULL, 0);
+            } else if (net->peers[i].network == PEER_NET_ECHOLINK) {
+                uint8_t bye[64];
+                int blen = el_build_bye_pkt(bye, sizeof(bye));
+                if (blen > 0) (void)el_send_udp(&net->el, 1, net->peers[i].addr.sin_addr.s_addr, bye, (size_t)blen);
             }
             asl_codec_ctx_destroy(&net->peers[i].codec_ctx);
             net->peers[i].active = 0;
@@ -706,19 +746,48 @@ static int allstar_net_disconnect(AllstarNet* net, const char* node) {
     return removed;
 }
 
-// Signal Asterisk app_rpt RADIO_KEY (12) / RADIO_UNKEY (13) on local RF COR transitions!
+// Helper: encode & send 640-sample (4 x 20ms GSM 06.10 = 132 B) EchoLink 0xC0/PT=3 voice packet
+static void el_flush_tx_gsm_packet(AllstarNet* net, AllstarPeer* p) {
+    if (!net || !p || p->el_tx_cnt <= 0) return;
+    if (p->el_tx_cnt < 640) {
+        memset(p->el_tx_pcm + p->el_tx_cnt, 0, (size_t)(640 - p->el_tx_cnt) * sizeof(int16_t));
+    }
+    uint8_t pkt[12 + 4 * 33];
+    pkt[0] = 0xC0; // EchoLink RTP v3 audio header
+    pkt[1] = 0x03; // Payload Type 3 = GSM 06.10
+    pkt[2] = (uint8_t)(p->rtp_seq >> 8);
+    pkt[3] = (uint8_t)(p->rtp_seq & 0xFF);
+    p->rtp_seq++;
+    memset(pkt + 4, 0, 8); // time = 0, ssrc = 0 (standard EchoLink QSO framing)
+    for (int f = 0; f < 4; ++f) {
+        (void)asl_codec_encode(&p->codec_ctx, ASL_FMT_GSM,
+                               p->el_tx_pcm + f * 160, 160,
+                               pkt + 12 + f * 33, 33);
+    }
+    (void)el_send_udp(&net->el, 0, p->addr.sin_addr.s_addr, pkt, sizeof(pkt));
+    p->el_tx_cnt = 0;
+}
+
+// Signal Asterisk app_rpt RADIO_KEY (12) / RADIO_UNKEY (13) and flush EchoLink GSM tail on unkey!
 static void allstar_net_set_local_key(AllstarNet* net, int keyed) {
-    if (!net || net->iax_sock < 0) return;
+    if (!net) return;
     uint32_t now_ms = asl_now_ms();
     for (int i = 0; i < ASL_MAX_PEERS; ++i) {
         AllstarPeer* p = &net->peers[i];
-        if (!p->active || p->network != PEER_NET_ALLSTAR || p->monitor_only) continue;
-        if (!p->established || !p->remote_callno) continue;
+        if (!p->active || p->monitor_only || !p->established) continue;
+        if (p->network == PEER_NET_ECHOLINK) {
+            p->local_keyed = keyed ? 1 : 0;
+            if (!keyed && p->el_tx_cnt > 0) {
+                el_flush_tx_gsm_packet(net, p);
+            }
+            continue;
+        }
+        if (net->iax_sock < 0 || !p->remote_callno) continue;
         if (p->local_keyed == (keyed ? 1 : 0)) continue;
         p->local_keyed = keyed ? 1 : 0;
         uint32_t ts = now_ms - p->ts_base_ms;
         if (keyed) {
-            p->need_full_voice = 1; // Always lead each keyup with a Full Voice Frame (ULAW)!
+            p->need_full_voice = 1; // Always lead each keyup with a Full Voice Frame!
             iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
                           ts, p->oseq++, p->iseq, 4 /*CONTROL*/, 12 /*AST_CONTROL_RADIO_KEY*/, NULL, 0);
         } else {
@@ -731,8 +800,6 @@ static void allstar_net_set_local_key(AllstarNet* net, int keyed) {
 // Broadcast 8 kSPS RF RX PCM audio frame (e.g. 160 samples = 20 ms) to connected transceive peers
 static void allstar_net_send_audio(AllstarNet* net, const int16_t* pcm, int nsamples) {
     if (!net || !pcm || nsamples <= 0 || nsamples > 160) return;
-    uint8_t ulaw[160];
-    for (int i = 0; i < nsamples; ++i) ulaw[i] = asl_lin2ulaw(pcm[i]);
 
     uint32_t now_ms = asl_now_ms();
     for (int i = 0; i < ASL_MAX_PEERS; ++i) {
@@ -773,20 +840,20 @@ static void allstar_net_send_audio(AllstarNet* net, const int16_t* pcm, int nsam
                 (void)sendto(net->iax_sock, pkt, (size_t)(4 + wlen), 0,
                              (const struct sockaddr*)&p->addr, sizeof(p->addr));
             }
-        } else if (p->network == PEER_NET_ECHOLINK && net->el_rtp_sock >= 0) {
-            // RTP v2 header (12 bytes, PT=0 PCMU) + audio payload
-            uint8_t pkt[12 + 160];
-            uint32_t rtp_ts = (now_ms - p->ts_base_ms) * 8U;
-            pkt[0] = 0x80; pkt[1] = 0x00;
-            pkt[2] = (uint8_t)(p->rtp_seq >> 8); pkt[3] = (uint8_t)(p->rtp_seq & 0xFF);
-            p->rtp_seq++;
-            pkt[4] = (uint8_t)(rtp_ts >> 24); pkt[5] = (uint8_t)(rtp_ts >> 16);
-            pkt[6] = (uint8_t)(rtp_ts >> 8);  pkt[7] = (uint8_t)(rtp_ts & 0xFF);
-            pkt[8]  = (uint8_t)(p->rtp_ssrc >> 24); pkt[9]  = (uint8_t)(p->rtp_ssrc >> 16);
-            pkt[10] = (uint8_t)(p->rtp_ssrc >> 8);  pkt[11] = (uint8_t)(p->rtp_ssrc & 0xFF);
-            memcpy(pkt + 12, ulaw, (size_t)nsamples);
-            (void)sendto(net->el_rtp_sock, pkt, (size_t)(12 + nsamples), 0,
-                         (const struct sockaddr*)&p->addr, sizeof(p->addr));
+        } else if (p->network == PEER_NET_ECHOLINK) {
+            if (!p->established) continue;
+            p->local_keyed = 1;
+            int off = 0;
+            while (off < nsamples) {
+                int take = 640 - p->el_tx_cnt;
+                if (take > nsamples - off) take = nsamples - off;
+                memcpy(p->el_tx_pcm + p->el_tx_cnt, pcm + off, (size_t)take * sizeof(int16_t));
+                p->el_tx_cnt += take;
+                off += take;
+                if (p->el_tx_cnt >= 640) {
+                    el_flush_tx_gsm_packet(net, p);
+                }
+            }
         }
     }
 }
@@ -1279,23 +1346,167 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
         }
     }
 
-    // 2. Drain EchoLink RTP packets (UDP 5198)
-    while (net->el_rtp_sock >= 0) {
-        slen = sizeof(src);
-        ssize_t n = recvfrom(net->el_rtp_sock, buf, sizeof(buf), 0, (struct sockaddr*)&src, &slen);
-        if (n <= 12) break;
-        for (int i = 0; i < ASL_MAX_PEERS; ++i) {
-            AllstarPeer* p = &net->peers[i];
-            if (p->active && p->network == PEER_NET_ECHOLINK && p->addr.sin_addr.s_addr == src.sin_addr.s_addr) {
-                p->last_rx_at = now;
-                if ((buf[1] & 0x7F) == 0) { // PCMU
-                    p->codec_fmt = ASL_FMT_ULAW;
-                    peer_push_pcm(p, ASL_FMT_ULAW, buf + 12, (int)(n - 12));
-                } else if ((buf[1] & 0x7F) == 3) { // GSM
-                    p->codec_fmt = ASL_FMT_GSM;
-                    peer_push_pcm(p, ASL_FMT_GSM, buf + 12, (int)(n - 12));
+    // 2. Unified EchoLink RTP (5198) + RTCP SDES/BYE (5199) handler (Direct UDP + Proxied TCP:8100)
+    // Helper inline lambda-style loop over both direct UDP sockets and proxied rx_q:
+    for (int src_mode = 0; src_mode < 3; ++src_mode) {
+        for (;;) {
+            uint32_t sip = 0;
+            int is_ctrl = 0;
+            int pkt_len = 0;
+            if (src_mode == 0) {
+                if (net->el_rtp_sock < 0) break;
+                slen = sizeof(src);
+                ssize_t n = recvfrom(net->el_rtp_sock, buf, sizeof(buf), 0, (struct sockaddr*)&src, &slen);
+                if (n <= 0) break;
+                sip = src.sin_addr.s_addr; is_ctrl = 0; pkt_len = (int)n;
+            } else if (src_mode == 1) {
+                if (net->el_rtcp_sock < 0) break;
+                slen = sizeof(src);
+                ssize_t n = recvfrom(net->el_rtcp_sock, buf, sizeof(buf), 0, (struct sockaddr*)&src, &slen);
+                if (n <= 0) break;
+                sip = src.sin_addr.s_addr; is_ctrl = 1; pkt_len = (int)n;
+            } else {
+                ElUdpPkt qpkt;
+                if (!el_pop_rx_udp(&net->el, &qpkt)) break;
+                sip = qpkt.src_ip; is_ctrl = qpkt.is_ctrl; pkt_len = (int)qpkt.len;
+                memcpy(buf, qpkt.data, (size_t)pkt_len);
+            }
+
+            if (is_ctrl) {
+                int is_sdes = 0, is_bye = 0;
+                char rcall[24] = "";
+                if (el_parse_rtcp_pkt(buf, pkt_len, &is_sdes, &is_bye, rcall, sizeof(rcall)) != 0) continue;
+                AllstarPeer* mp = NULL;
+                for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+                    if (net->peers[i].active && net->peers[i].network == PEER_NET_ECHOLINK &&
+                        net->peers[i].addr.sin_addr.s_addr == sip) {
+                        mp = &net->peers[i];
+                        break;
+                    }
                 }
-                break;
+                if (is_bye && mp) {
+                    fprintf(stderr, "echolink: RTCP BYE from %s (#%s) — disconnected\n", mp->callsign, mp->node);
+                    asl_codec_ctx_destroy(&mp->codec_ctx);
+                    mp->active = 0;
+                } else if (is_sdes) {
+                    if (mp) {
+                        int was_est = mp->established;
+                        mp->established = 1;
+                        mp->last_rx_at  = now;
+                        if (rcall[0]) snprintf(mp->callsign, sizeof(mp->callsign), "%.23s", rcall);
+                        if (!was_est) {
+                            net->last_link_alert[0] = '\0';
+                            fprintf(stderr, "echolink: RTCP SDES from %s (#%s) — QSO LIVE!\n", mp->callsign, mp->node);
+                        }
+                        if (!mp->el_sent_info) {
+                            mp->el_sent_info = 1;
+                            char info[128];
+                            int ilen = snprintf(info, sizeof(info), "oNDATA\rLibreNode %s\r%s\r",
+                                                c->echolink_callsign, c->echolink_location);
+                            (void)el_send_udp(&net->el, 0, sip, info, (size_t)(ilen + 1));
+                        }
+                    } else if (c->echolink_enabled && c->echolink_allow_inbound) {
+                        // Accept inbound EchoLink SDES only if sender IP is verified in live directory
+                        ElStation st_in;
+                        int verified = 0;
+                        pthread_mutex_lock(&net->el.lock);
+                        for (int k = 0; k < net->el.station_cnt; ++k) {
+                            if (net->el.stations[k].ip_net == sip) {
+                                st_in = net->el.stations[k];
+                                verified = 1;
+                                break;
+                            }
+                        }
+                        pthread_mutex_unlock(&net->el.lock);
+                        int slot = -1;
+                        if (verified) {
+                            for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+                                if (!net->peers[i].active) { slot = i; break; }
+                            }
+                        }
+                        if (verified && slot >= 0) {
+                            AllstarPeer* np = &net->peers[slot];
+                            asl_codec_ctx_destroy(&np->codec_ctx);
+                            memset(np, 0, sizeof(*np));
+                            asl_codec_ctx_init(&np->codec_ctx);
+                            np->active      = 1;
+                            np->established = 1;
+                            np->network     = PEER_NET_ECHOLINK;
+                            np->codec_fmt   = ASL_FMT_GSM;
+                            np->addr.sin_family = AF_INET;
+                            np->addr.sin_addr.s_addr = sip;
+                            np->addr.sin_port = htons(5198);
+                            np->connected_at = now;
+                            np->last_rx_at   = now;
+                            np->el_last_sdes_tx = now;
+                            const char* in_cs = rcall[0] ? rcall : st_in.callsign;
+                            snprintf(np->callsign, sizeof(np->callsign), "%.23s", in_cs);
+                            snprintf(np->node, sizeof(np->node), "%u", (unsigned)st_in.node_id);
+                            snprintf(np->label, sizeof(np->label), "%.23s (in)", in_cs);
+                            uint8_t sdes[192];
+                            int slen = el_build_sdes_pkt(sdes, sizeof(sdes), c->echolink_callsign, c->echolink_location);
+                            if (slen > 0) (void)el_send_udp(&net->el, 1, sip, sdes, (size_t)slen);
+                            fprintf(stderr, "echolink: INBOUND QSO accepted from %s (#%s)\n", np->callsign, np->node);
+                        }
+                    }
+                }
+            } else if (pkt_len > 12) {
+                // UDP 5198 Audio packet (0xC0 PT=3 GSM 4-frame, or 0x80 PT=0 PCMU fallback)
+                for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+                    AllstarPeer* p = &net->peers[i];
+                    if (p->active && p->network == PEER_NET_ECHOLINK && p->addr.sin_addr.s_addr == sip) {
+                        p->last_rx_at = now;
+                        if (buf[0] == 0xC0 && (buf[1] & 0x7F) == 3) {
+                            p->established = 1;
+                            p->codec_fmt   = ASL_FMT_GSM;
+                            for (int off = 12; off + 33 <= pkt_len; off += 33) {
+                                peer_push_pcm(p, ASL_FMT_GSM, buf + off, 33);
+                            }
+                        } else if ((buf[0] & 0xC0) == 0x80 && (buf[1] & 0x7F) == 0) {
+                            p->established = 1;
+                            p->codec_fmt   = ASL_FMT_ULAW;
+                            peer_push_pcm(p, ASL_FMT_ULAW, buf + 12, pkt_len - 12);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Periodic EchoLink RTCP SDES connect retry (2s x 5 = 10s timeout) & 10s keepalive + 35s RX timeout
+    for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+        AllstarPeer* p = &net->peers[i];
+        if (!p->active || p->network != PEER_NET_ECHOLINK) continue;
+        if (!p->established) {
+            if (now - p->el_last_sdes_tx >= 2) {
+                if (p->el_sdes_retries < 4) {
+                    p->el_sdes_retries++;
+                    p->el_last_sdes_tx = now;
+                    uint8_t sdes[192];
+                    int slen = el_build_sdes_pkt(sdes, sizeof(sdes), c->echolink_callsign, c->echolink_location);
+                    if (slen > 0) (void)el_send_udp(&net->el, 1, p->addr.sin_addr.s_addr, sdes, (size_t)slen);
+                } else {
+                    char amsg[160];
+                    snprintf(amsg, sizeof(amsg),
+                             "EchoLink %.23s (#%.15s) did not respond — try Auto Public Proxy if behind NAT/CGNAT",
+                             p->callsign, p->node);
+                    asl_set_link_alert(net, amsg);
+                    asl_codec_ctx_destroy(&p->codec_ctx);
+                    p->active = 0;
+                }
+            }
+        } else {
+            if (now - p->el_last_sdes_tx >= 10) {
+                p->el_last_sdes_tx = now;
+                uint8_t sdes[192];
+                int slen = el_build_sdes_pkt(sdes, sizeof(sdes), c->echolink_callsign, c->echolink_location);
+                if (slen > 0) (void)el_send_udp(&net->el, 1, p->addr.sin_addr.s_addr, sdes, (size_t)slen);
+            }
+            if (now - p->last_rx_at >= 45) {
+                fprintf(stderr, "echolink: %s (#%s) timed out (45s no RTCP keepalive)\n", p->callsign, p->node);
+                asl_codec_ctx_destroy(&p->codec_ctx);
+                p->active = 0;
             }
         }
     }

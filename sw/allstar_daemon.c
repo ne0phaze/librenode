@@ -843,13 +843,29 @@ static int apply_wifi_config(const char* ssid, const char* psk, char* err, size_
 // ----------------------------------------------------------------------------
 static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     pthread_mutex_lock(&d->lock);
-    char e_msg[256], e_iax[192], e_el[192], e_node[48], e_cs[48], e_elcs[48];
+    char e_msg[256], e_iax[192], e_el[256], e_node[48], e_cs[48], e_elcs[48];
+    char e_elmode[48], e_eldisc[48], e_elpxn[96], e_elpxa[128], e_elsrvmsg[256];
     allstar_json_esc(d->status_msg, e_msg, sizeof(e_msg));
     allstar_json_esc(d->net.iax_reg_status, e_iax, sizeof(e_iax));
     allstar_json_esc(d->net.el_reg_status, e_el, sizeof(e_el));
     allstar_json_esc(d->cfg.allstar_node, e_node, sizeof(e_node));
     allstar_json_esc(d->cfg.allstar_callsign, e_cs, sizeof(e_cs));
     allstar_json_esc(d->cfg.echolink_callsign, e_elcs, sizeof(e_elcs));
+    allstar_json_esc(d->cfg.echolink_mode, e_elmode, sizeof(e_elmode));
+    int el_dir_cnt = 0, el_px_conn = 0;
+    char el_disc_raw[24] = "", el_pxn_raw[48] = "", el_pxa_raw[80] = "", el_smsg_raw[160] = "";
+    pthread_mutex_lock(&d->net.el.lock);
+    el_dir_cnt = d->net.el.dir_count;
+    el_px_conn = d->net.el.proxy_connected;
+    snprintf(el_disc_raw, sizeof(el_disc_raw), "%s", d->net.el.discovered_node);
+    snprintf(el_pxn_raw, sizeof(el_pxn_raw), "%s", d->net.el.active_proxy_name);
+    snprintf(el_pxa_raw, sizeof(el_pxa_raw), "%s", d->net.el.active_proxy_addr);
+    snprintf(el_smsg_raw, sizeof(el_smsg_raw), "%s", d->net.el.server_msg);
+    pthread_mutex_unlock(&d->net.el.lock);
+    allstar_json_esc(el_disc_raw[0] ? el_disc_raw : d->cfg.echolink_node, e_eldisc, sizeof(e_eldisc));
+    allstar_json_esc(el_pxn_raw, e_elpxn, sizeof(e_elpxn));
+    allstar_json_esc(el_pxa_raw, e_elpxa, sizeof(e_elpxa));
+    allstar_json_esc(el_smsg_raw, e_elsrvmsg, sizeof(e_elsrvmsg));
 
     time_t now_st = time(NULL);
     long tx_el = (d->fpga.ptt_state && d->tx_start_ts > 0 && now_st >= d->tx_start_ts) ? (long)(now_st - d->tx_start_ts) : 0L;
@@ -919,7 +935,10 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         "\"active_codec\":\"%s\",\"active_codec_kbps\":%d,\"codec_warning\":\"%s\",\"link_alert\":\"%s\","
         "\"allstar_enabled\":%s,\"allstar_node\":\"%s\",\"allstar_callsign\":\"%s\","
         "\"allstar_registered\":%s,\"allstar_reg_status\":\"%s\","
-        "\"echolink_enabled\":%s,\"echolink_callsign\":\"%s\","
+        "\"echolink_enabled\":%s,\"echolink_mode\":\"%s\",\"echolink_callsign\":\"%s\","
+        "\"echolink_discovered_node\":\"%s\",\"echolink_dir_count\":%d,"
+        "\"echolink_proxy_connected\":%s,\"echolink_proxy_name\":\"%s\",\"echolink_proxy_addr\":\"%s\","
+        "\"echolink_server_msg\":\"%s\","
         "\"echolink_registered\":%s,\"echolink_reg_status\":\"%s\","
         "\"status_msg\":\"%s\",\"links\":[",
         d->fpga.sim_mode ? "true" : "false", d->fpga.version,
@@ -942,7 +961,10 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         active_codec_str, asl_codec_kbps(active_fmt), e_cwarn, e_lalert,
         d->cfg.allstar_enabled ? "true" : "false", e_node, e_cs,
         d->net.iax_registered ? "true" : "false", e_iax,
-        d->cfg.echolink_enabled ? "true" : "false", e_elcs,
+        d->cfg.echolink_enabled ? "true" : "false", e_elmode, e_elcs,
+        e_eldisc, el_dir_cnt,
+        el_px_conn ? "true" : "false", e_elpxn, e_elpxa,
+        e_elsrvmsg,
         d->net.el_registered ? "true" : "false", e_el,
         e_msg);
 
@@ -1697,15 +1719,30 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         }
 
         (void)asl_jbool(body, "echolink_enabled", &next.echolink_enabled);
+        (void)asl_jbool(body, "echolink_allow_inbound", &next.echolink_allow_inbound);
+        (void)asl_jstr(body, "echolink_mode", next.echolink_mode, sizeof(next.echolink_mode));
+        if (strcmp(next.echolink_mode, "proxy_auto") != 0 &&
+            strcmp(next.echolink_mode, "proxy_manual") != 0 &&
+            strcmp(next.echolink_mode, "direct") != 0) {
+            snprintf(next.echolink_mode, sizeof(next.echolink_mode), "proxy_auto");
+        }
         (void)asl_jstr(body, "echolink_callsign", next.echolink_callsign, sizeof(next.echolink_callsign));
         (void)asl_jstr(body, "echolink_node", next.echolink_node, sizeof(next.echolink_node));
         (void)asl_jstr(body, "echolink_server", next.echolink_server, sizeof(next.echolink_server));
         (void)asl_jstr(body, "echolink_location", next.echolink_location, sizeof(next.echolink_location));
         (void)asl_jint(body, "echolink_max_stns", &next.echolink_max_stns);
+        (void)asl_jstr(body, "echolink_proxy_host", next.echolink_proxy_host, sizeof(next.echolink_proxy_host));
+        (void)asl_jint(body, "echolink_proxy_port", &next.echolink_proxy_port);
+        if (next.echolink_proxy_port <= 0 || next.echolink_proxy_port > 65535) next.echolink_proxy_port = 8100;
         pw_tmp[0] = '\0'; clr_pw = 0;
         if (asl_jbool(body, "clear_echolink_password", &clr_pw) == 0 && clr_pw) next.echolink_password[0] = '\0';
         else if (asl_jstr(body, "echolink_password", pw_tmp, sizeof(pw_tmp)) == 0 && pw_tmp[0]) {
             snprintf(next.echolink_password, sizeof(next.echolink_password), "%s", pw_tmp);
+        }
+        pw_tmp[0] = '\0'; clr_pw = 0;
+        if (asl_jbool(body, "clear_echolink_proxy_password", &clr_pw) == 0 && clr_pw) next.echolink_proxy_password[0] = '\0';
+        else if (asl_jstr(body, "echolink_proxy_password", pw_tmp, sizeof(pw_tmp)) == 0 && pw_tmp[0]) {
+            snprintf(next.echolink_proxy_password, sizeof(next.echolink_proxy_password), "%.63s", pw_tmp);
         }
 
         (void)asl_jbool(body, "dtmf_en", &next.dtmf_en);
@@ -1735,6 +1772,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         } else {
             g_asl.cfg = next;
             allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
+            allstar_net_apply_config(&g_asl.net, &g_asl.cfg);
             g_asl.net.iax_last_reg_try = 0;
             g_asl.net.el_last_reg_try  = 0;
             (void)allstar_config_save(&g_asl.cfg);
@@ -1889,6 +1927,74 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
         }
         }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/echolink/reconnect") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+            el_client_force_reconnect(&g_asl.net.el);
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "ECHOLINK_RECONN", "Triggered EchoLink proxy/directory reconnect");
+            send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/echolink/proxies") == 0) {
+        char* j = (char*)malloc(16384);
+        if (j) {
+            size_t pos = (size_t)snprintf(j, 16384, "{\"ok\":true,\"proxies\":[");
+            pthread_mutex_lock(&g_asl.net.el.lock);
+            int emitted = 0;
+            for (int i = 0; i < g_asl.net.el.proxy_cnt && pos + 256 < 16384; ++i) {
+                const ElProxyInfo* pi = &g_asl.net.el.proxies[i];
+                char en[64], eh[128], ec[160];
+                allstar_json_esc(pi->name, en, sizeof(en));
+                allstar_json_esc(pi->host, eh, sizeof(eh));
+                allstar_json_esc(pi->comment, ec, sizeof(ec));
+                pos += (size_t)snprintf(j + pos, 16384 - pos,
+                    "%s{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"allows_link\":%s,\"comment\":\"%s\"}",
+                    emitted++ ? "," : "", en, eh, (unsigned)pi->port, pi->allows_link ? "true" : "false", ec);
+            }
+            pthread_mutex_unlock(&g_asl.net.el.lock);
+            snprintf(j + pos, 16384 - pos, "]}");
+            send_http_json(cfd, 200, "OK", j);
+            free(j);
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/echolink/stations") == 0) {
+        char query[48] = "";
+        const char* qs = strchr(raw_path, '?');
+        if (qs) {
+            const char* qp = strstr(qs, "q=");
+            if (qp) {
+                qp += 2;
+                size_t o = 0;
+                while (qp[o] && qp[o] != '&' && o + 1 < sizeof(query)) {
+                    query[o] = (qp[o] == '+') ? ' ' : qp[o];
+                    o++;
+                }
+                query[o] = '\0';
+            }
+        }
+        char* j = (char*)malloc(16384);
+        if (j) {
+            size_t pos = (size_t)snprintf(j, 16384, "{\"ok\":true,\"total\":%d,\"stations\":[", g_asl.net.el.dir_count);
+            pthread_mutex_lock(&g_asl.net.el.lock);
+            int emitted = 0;
+            for (int i = 0; i < g_asl.net.el.station_cnt && emitted < 25 && pos + 200 < 16384; ++i) {
+                const ElStation* st = &g_asl.net.el.stations[i];
+                char id_s[16];
+                snprintf(id_s, sizeof(id_s), "%u", (unsigned)st->node_id);
+                if (query[0] && !strcasestr(st->callsign, query) && !strcasestr(st->location, query) && !strstr(id_s, query)) {
+                    continue;
+                }
+                char ec[48], eloc[80];
+                allstar_json_esc(st->callsign, ec, sizeof(ec));
+                allstar_json_esc(st->location, eloc, sizeof(eloc));
+                pos += (size_t)snprintf(j + pos, 16384 - pos,
+                    "%s{\"callsign\":\"%s\",\"node\":\"%s\",\"location\":\"%s\"}",
+                    emitted++ ? "," : "", ec, id_s, eloc);
+            }
+            pthread_mutex_unlock(&g_asl.net.el.lock);
+            snprintf(j + pos, 16384 - pos, "]}");
+            send_http_json(cfd, 200, "OK", j);
+            free(j);
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/wifi") == 0) {
         char j[512];
         build_wifi_json(j, sizeof(j));
@@ -1969,7 +2075,7 @@ int main(int argc, char** argv) {
     allstar_audio_dsp_init(&g_asl.adsp);
     (void)allstar_fpga_open(&g_asl.fpga, fpga_base, force_sim);
     allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
-    allstar_net_init(&g_asl.net, &g_asl.cfg);
+    allstar_net_init_ex(&g_asl.net, &g_asl.cfg, g_asl.fpga.sim_mode);
     snprintf(g_asl.status_msg, sizeof(g_asl.status_msg),
              "LibreNode Ready (%s · %.4f MHz)",
              g_asl.fpga.sim_mode ? "Sim" : "FPGA HW", g_asl.cfg.rx_freq_mhz);

@@ -111,14 +111,19 @@ typedef struct {
     int    allstar_iax_port;
     char   allstar_reg_server[96];
 
-    // EchoLink Node Identity & Credentials (password encrypted on disk!)
+    // EchoLink Node Identity, NAT Proxy Mode & Credentials (passwords encrypted on disk!)
     int    echolink_enabled;
-    char   echolink_callsign[24]; // e.g. "N0CALL-L"
-    char   echolink_node[24];     // 6-digit EchoLink node #
+    int    echolink_allow_inbound;     // 1 = accept inbound EchoLink RTCP SDES calls
+    char   echolink_mode[24];          // "proxy_auto" (default), "proxy_manual", or "direct"
+    char   echolink_callsign[24];      // e.g. "N0CALL-L"
+    char   echolink_node[24];          // Optional; auto-discovered from directory on login!
     char   echolink_password[128];
-    char   echolink_server[96];   // default "servers.echolink.org"
+    char   echolink_server[96];        // default "servers.echolink.org"
     char   echolink_location[64];
     int    echolink_max_stns;
+    char   echolink_proxy_host[96];    // Manual/Private EchoLink Proxy host/IP
+    int    echolink_proxy_port;        // default 8100
+    char   echolink_proxy_password[64];// Encrypted in vault; blank = "PUBLIC"
 
     // Hardware DTMF Control Settings & Custom Macros
     int    dtmf_en;
@@ -405,10 +410,13 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->allstar_iax_port      = 4569;
     snprintf(c->allstar_reg_server, sizeof(c->allstar_reg_server), "register.allstarlink.org");
 
-    c->echolink_enabled   = 0;
+    c->echolink_enabled       = 0;
+    c->echolink_allow_inbound = 0;
+    snprintf(c->echolink_mode, sizeof(c->echolink_mode), "proxy_auto");
     snprintf(c->echolink_server, sizeof(c->echolink_server), "servers.echolink.org");
-    snprintf(c->echolink_location, sizeof(c->echolink_location), "LibreSDR AllStar Hotspot");
-    c->echolink_max_stns  = 4;
+    snprintf(c->echolink_location, sizeof(c->echolink_location), "LibreNode Hotspot");
+    c->echolink_max_stns      = 4;
+    c->echolink_proxy_port    = 8100;
 
     c->dtmf_en               = 1;
     c->dtmf_mute_audio       = 1;
@@ -479,9 +487,10 @@ static int allstar_config_save(const AllstarConfig* c) {
     snprintf(path, sizeof(path), "%s/config.json", dir);
     snprintf(tmp, sizeof(tmp), "%s/config.json.tmp", dir);
 
-    char asl_pw_enc[320] = "", el_pw_enc[320] = "", pin_enc[160] = "";
+    char asl_pw_enc[320] = "", el_pw_enc[320] = "", el_ppw_enc[256] = "", pin_enc[160] = "";
     allstar_vault_encrypt(c->allstar_password, asl_pw_enc, sizeof(asl_pw_enc));
     allstar_vault_encrypt(c->echolink_password, el_pw_enc, sizeof(el_pw_enc));
+    allstar_vault_encrypt(c->echolink_proxy_password, el_ppw_enc, sizeof(el_ppw_enc));
     allstar_vault_encrypt(c->dtmf_pin, pin_enc, sizeof(pin_enc));
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -499,10 +508,12 @@ static int allstar_config_save(const AllstarConfig* c) {
     allstar_json_esc(c->allstar_reg_server, e6, sizeof(e6));
     allstar_json_esc(c->echolink_callsign, e7, sizeof(e7));
 
-    char e8[128], e9[128], e10[128];
+    char e8[128], e9[128], e10[128], e11[64], e12[192];
     allstar_json_esc(c->echolink_node, e8, sizeof(e8));
     allstar_json_esc(c->echolink_server, e9, sizeof(e9));
     allstar_json_esc(c->echolink_location, e10, sizeof(e10));
+    allstar_json_esc(c->echolink_mode, e11, sizeof(e11));
+    allstar_json_esc(c->echolink_proxy_host, e12, sizeof(e12));
 
     fprintf(f,
         "{\n"
@@ -553,12 +564,17 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"allstar_iax_port\": %d,\n"
         "  \"allstar_reg_server\": \"%s\",\n"
         "  \"echolink_enabled\": %s,\n"
+        "  \"echolink_allow_inbound\": %s,\n"
+        "  \"echolink_mode\": \"%s\",\n"
         "  \"echolink_callsign\": \"%s\",\n"
         "  \"echolink_node\": \"%s\",\n"
         "  \"echolink_password_enc\": \"%s\",\n"
         "  \"echolink_server\": \"%s\",\n"
         "  \"echolink_location\": \"%s\",\n"
         "  \"echolink_max_stns\": %d,\n"
+        "  \"echolink_proxy_host\": \"%s\",\n"
+        "  \"echolink_proxy_port\": %d,\n"
+        "  \"echolink_proxy_password_enc\": \"%s\",\n"
         "  \"dtmf_en\": %s,\n"
         "  \"dtmf_mute_audio\": %s,\n"
         "  \"dtmf_allow_connect\": %s,\n"
@@ -579,7 +595,8 @@ static int allstar_config_save(const AllstarConfig* c) {
         c->courtesy_en ? "true" : "false", c->courtesy_hz, c->courtesy_ms,
         c->cw_id_en ? "true" : "false", e3, c->cw_id_interval_sec, c->cw_wpm, c->cw_hz,
         c->allstar_enabled ? "true" : "false", c->allstar_allow_inbound ? "true" : "false", e4, e5, asl_pw_enc, c->allstar_iax_port, e6,
-        c->echolink_enabled ? "true" : "false", e7, e8, el_pw_enc, e9, e10, c->echolink_max_stns,
+        c->echolink_enabled ? "true" : "false", c->echolink_allow_inbound ? "true" : "false", e11,
+        e7, e8, el_pw_enc, e9, e10, c->echolink_max_stns, e12, c->echolink_proxy_port, el_ppw_enc,
         c->dtmf_en ? "true" : "false", c->dtmf_mute_audio ? "true" : "false",
         c->dtmf_allow_connect ? "true" : "false", c->dtmf_allow_disconnect ? "true" : "false",
         c->dtmf_allow_status ? "true" : "false", c->dtmf_allow_parrot ? "true" : "false",
@@ -797,14 +814,28 @@ static void allstar_config_load(AllstarConfig* c) {
     }
 
     (void)asl_jbool(buf, "echolink_enabled", &c->echolink_enabled);
+    (void)asl_jbool(buf, "echolink_allow_inbound", &c->echolink_allow_inbound);
+    (void)asl_jstr(buf, "echolink_mode", c->echolink_mode, sizeof(c->echolink_mode));
+    if (strcmp(c->echolink_mode, "proxy_auto") != 0 &&
+        strcmp(c->echolink_mode, "proxy_manual") != 0 &&
+        strcmp(c->echolink_mode, "direct") != 0) {
+        snprintf(c->echolink_mode, sizeof(c->echolink_mode), "proxy_auto");
+    }
     (void)asl_jstr(buf, "echolink_callsign", c->echolink_callsign, sizeof(c->echolink_callsign));
     (void)asl_jstr(buf, "echolink_node", c->echolink_node, sizeof(c->echolink_node));
     (void)asl_jstr(buf, "echolink_server", c->echolink_server, sizeof(c->echolink_server));
     (void)asl_jstr(buf, "echolink_location", c->echolink_location, sizeof(c->echolink_location));
     (void)asl_jint(buf, "echolink_max_stns", &c->echolink_max_stns);
+    (void)asl_jstr(buf, "echolink_proxy_host", c->echolink_proxy_host, sizeof(c->echolink_proxy_host));
+    (void)asl_jint(buf, "echolink_proxy_port", &c->echolink_proxy_port);
+    if (c->echolink_proxy_port <= 0 || c->echolink_proxy_port > 65535) c->echolink_proxy_port = 8100;
     enc[0] = '\0';
     if (asl_jstr(buf, "echolink_password_enc", enc, sizeof(enc)) == 0 && enc[0]) {
         allstar_vault_decrypt(enc, c->echolink_password, sizeof(c->echolink_password));
+    }
+    enc[0] = '\0';
+    if (asl_jstr(buf, "echolink_proxy_password_enc", enc, sizeof(enc)) == 0 && enc[0]) {
+        allstar_vault_decrypt(enc, c->echolink_proxy_password, sizeof(c->echolink_proxy_password));
     }
 
     (void)asl_jbool(buf, "dtmf_en", &c->dtmf_en);
@@ -827,7 +858,7 @@ static void allstar_config_load(AllstarConfig* c) {
 
 // Serialize config to JSON with ALL passwords/PINs strictly REDACTED!
 static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_t sz) {
-    char e1[128], e2[128], e3[128], e4[128], e5[128], e6[128], e7[128], e8[128], e9[128], e10[128];
+    char e1[128], e2[128], e3[128], e4[128], e5[128], e6[128], e7[128], e8[128], e9[128], e10[128], e11[64], e12[192];
     allstar_json_esc(c->rx_gain_mode, e1, sizeof(e1));
     allstar_json_esc(c->sql_mode, e2, sizeof(e2));
     allstar_json_esc(c->cw_id_text, e3, sizeof(e3));
@@ -838,6 +869,8 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
     allstar_json_esc(c->echolink_node, e8, sizeof(e8));
     allstar_json_esc(c->echolink_server, e9, sizeof(e9));
     allstar_json_esc(c->echolink_location, e10, sizeof(e10));
+    allstar_json_esc(c->echolink_mode, e11, sizeof(e11));
+    allstar_json_esc(c->echolink_proxy_host, e12, sizeof(e12));
 
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
@@ -856,8 +889,10 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"cw_id_en\":%s,\"cw_id_text\":\"%s\",\"cw_id_interval_sec\":%d,\"cw_wpm\":%d,\"cw_hz\":%d,"
         "\"allstar_enabled\":%s,\"allstar_allow_inbound\":%s,\"allstar_node\":\"%s\",\"allstar_callsign\":\"%s\","
         "\"has_allstar_password\":%s,\"allstar_iax_port\":%d,\"allstar_reg_server\":\"%s\","
-        "\"echolink_enabled\":%s,\"echolink_callsign\":\"%s\",\"echolink_node\":\"%s\","
+        "\"echolink_enabled\":%s,\"echolink_allow_inbound\":%s,\"echolink_mode\":\"%s\","
+        "\"echolink_callsign\":\"%s\",\"echolink_node\":\"%s\","
         "\"has_echolink_password\":%s,\"echolink_server\":\"%s\",\"echolink_location\":\"%s\",\"echolink_max_stns\":%d,"
+        "\"echolink_proxy_host\":\"%s\",\"echolink_proxy_port\":%d,\"has_echolink_proxy_password\":%s,"
         "\"dtmf_en\":%s,\"dtmf_mute_audio\":%s,\"dtmf_allow_connect\":%s,\"dtmf_allow_disconnect\":%s,"
         "\"dtmf_allow_status\":%s,\"dtmf_allow_parrot\":%s,\"dtmf_allow_cwid\":%s,\"has_dtmf_pin\":%s,"
         "\"macros\":[",
@@ -874,8 +909,9 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         c->cw_id_en ? "true" : "false", e3, c->cw_id_interval_sec, c->cw_wpm, c->cw_hz,
         c->allstar_enabled ? "true" : "false", c->allstar_allow_inbound ? "true" : "false", e4, e5,
         c->allstar_password[0] ? "true" : "false", c->allstar_iax_port, e6,
-        c->echolink_enabled ? "true" : "false", e7, e8,
+        c->echolink_enabled ? "true" : "false", c->echolink_allow_inbound ? "true" : "false", e11, e7, e8,
         c->echolink_password[0] ? "true" : "false", e9, e10, c->echolink_max_stns,
+        e12, c->echolink_proxy_port, c->echolink_proxy_password[0] ? "true" : "false",
         c->dtmf_en ? "true" : "false", c->dtmf_mute_audio ? "true" : "false",
         c->dtmf_allow_connect ? "true" : "false", c->dtmf_allow_disconnect ? "true" : "false",
         c->dtmf_allow_status ? "true" : "false", c->dtmf_allow_parrot ? "true" : "false",

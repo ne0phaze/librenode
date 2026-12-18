@@ -13,9 +13,9 @@ GSM_SRCS := $(addprefix $(GSM_DIR)/src/, \
 GSM_CFLAGS := -O3 -I$(GSM_DIR)/inc -DSASR -DWAV49 -DNeedFunctionPrototypes=1
 GSM_HOST_OBJS := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_host/%.o,$(GSM_SRCS))
 GSM_ARM_OBJS  := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_arm/%.o,$(GSM_SRCS))
-ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_net.h
+ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/echolink_client.h sw/allstar_net.h
 
-.PHONY: all host arm web verify verify-rtl verify-codecs verify-http release clean
+.PHONY: all host arm web verify verify-rtl verify-codecs verify-echolink verify-http release clean
 
 all: host web
 
@@ -40,6 +40,9 @@ sw/librenode_daemon_arm: sw/allstar_daemon.c $(ALLSTAR_HDRS) $(GSM_ARM_OBJS)
 sim/test_allstar_codecs: sim/test_allstar_codecs.c sw/allstar_codecs.h sw/allstar_crypto.h $(GSM_HOST_OBJS)
 	$(CC) $(CFLAGS) -I$(GSM_DIR)/inc sim/test_allstar_codecs.c $(GSM_HOST_OBJS) -lm -o $@
 
+sim/test_echolink: sim/test_echolink.c $(ALLSTAR_HDRS) $(GSM_HOST_OBJS)
+	$(CC) $(CFLAGS) -Wno-unused-function -I$(GSM_DIR)/inc sim/test_echolink.c $(GSM_HOST_OBJS) -lm -pthread -o $@
+
 web: web/index.html
 
 web/index.html: web/bundle.py web/icons.jsx web/ui.jsx web/security.jsx web/allstar.jsx web/app.jsx web/styles.css
@@ -55,6 +58,9 @@ verify-rtl:
 
 verify-codecs: sim/test_allstar_codecs
 	./sim/test_allstar_codecs
+
+verify-echolink: sim/test_echolink
+	./sim/test_echolink
 
 verify-http: sim/librenode_daemon web/index.html
 	@echo "=== LibreNode Daemon, Web UI & Security/Auth/HTTPS Smoke Test ==="
@@ -86,11 +92,11 @@ verify-http: sim/librenode_daemon web/index.html
 	echo "$$LOGJ" | grep -q '"CSRF_BLOCKED"'; \
 	echo "PASS: LibreNode HTTP Web UI, Auth/RBAC, CSRF, Remote Lockout, HTTPS & Audit Log smoke test passed."
 
-verify: verify-rtl verify-codecs verify-http
+verify: verify-rtl verify-codecs verify-echolink verify-http
 	@echo "=== ALL LIBRENODE VERIFICATION CHECKS PASSED ==="
 
 release: arm web
 	python3 scripts/build_release.py --out dist
 
 clean:
-	rm -rf build dist sim/librenode_daemon sim/allstar_daemon sim/test_allstar_codecs sw/librenode_daemon_arm sw/allstar_daemon_arm "$(OBJ_DIR)"
+	rm -rf build dist sim/librenode_daemon sim/allstar_daemon sim/test_allstar_codecs sim/test_echolink sw/librenode_daemon_arm sw/allstar_daemon_arm "$(OBJ_DIR)"

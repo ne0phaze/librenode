@@ -363,7 +363,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                 </span>
                 <span className={`pill pill-wrap pill-${status && status.echolink_registered ? "ok" : (status && status.echolink_enabled ? "warn" : "neutral")}`}>
                   <span className="pill-dot" />
-                  EchoLink {status && status.echolink_callsign ? status.echolink_callsign : "(Unset)"}: {status ? status.echolink_reg_status : "—"}
+                  EchoLink {status && status.echolink_callsign ? status.echolink_callsign : "(Unset)"}{status && status.echolink_discovered_node ? ` (#${status.echolink_discovered_node})` : ""}: {status ? status.echolink_reg_status : "—"}
                 </span>
               </div>
             </div>
@@ -462,9 +462,9 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                 type="text"
                 className="inp mono"
                 style={{ flex: 1, minWidth: 130 }}
-                placeholder={dialNet === "echolink" ? "EchoLink Node # (e.g. 9999)" : "AllStar Node # (e.g. 55553)"}
+                placeholder={dialNet === "echolink" ? "Node # or Callsign (e.g. 9999 or *ECHOTEST*)" : "AllStar Node # (e.g. 55553)"}
                 value={dialNode}
-                onChange={(e) => setDialNode(e.target.value.replace(/[^0-9A-Za-z-]/g, ""))}
+                onChange={(e) => setDialNode(e.target.value.replace(dialNet === "echolink" ? /[^0-9A-Za-z*-]/g : /[^0-9A-Za-z-]/g, ""))}
               />
               <select className="inp" style={{ width: 130 }} value={dialMode} onChange={(e) => setDialMode(e.target.value)}>
                 <option value="transceive">Transceive (*3)</option>
@@ -1057,6 +1057,7 @@ function AllstarLinksPage({ isAdmin }) {
   const [form, setForm] = useAslS(null);
   const [aslPw, setAslPw] = useAslS("");
   const [elPw, setElPw] = useAslS("");
+  const [elProxyPw, setElProxyPw] = useAslS("");
   const [favLabel, setFavLabel] = useAslS("");
   const [favNet, setFavNet] = useAslS("allstar");
   const [favNode, setFavNode] = useAslS("");
@@ -1088,6 +1089,7 @@ function AllstarLinksPage({ isAdmin }) {
       const payload = { ...form, ...extra };
       if (aslPw) payload.allstar_password = aslPw;
       if (elPw)  payload.echolink_password = elPw;
+      if (elProxyPw) payload.echolink_proxy_password = elProxyPw;
       const r = await fetch(aslApiBase() + "/api/allstar/config", {
         method: "POST", credentials: "same-origin",
         headers: aslAuthHeaders(true), body: JSON.stringify(payload)
@@ -1097,8 +1099,8 @@ function AllstarLinksPage({ isAdmin }) {
         setErr(j.error || `HTTP ${r.status}`);
       } else {
         setCfg(j); setForm({ ...j });
-        setAslPw(""); setElPw("");
-        setMsg("Credentials encrypted & saved securely to LibreSDR vault (0600, write-only).");
+        setAslPw(""); setElPw(""); setElProxyPw("");
+        setMsg("Credentials encrypted & saved securely to LibreNode vault (0600, write-only).");
       }
     } catch (e) {
       setErr("Failed to save credentials.");
@@ -1176,31 +1178,93 @@ function AllstarLinksPage({ isAdmin }) {
         </Card>
 
         <Card
-          title="EchoLink Node Credentials (Encrypted Vault)"
-          sub="Dial EchoLink nodes via Web UI or RF DTMF (*33 + 6-digit node #)"
+          title="EchoLink Credentials &amp; NAT Proxy (Encrypted Vault)"
+          sub="Auto Public Proxy works behind NAT, CGNAT &amp; cellular hotspots (like iOS/Android) with zero port forwarding"
           className="span-6"
-          right={<Pill tone={status && status.echolink_registered ? "ok" : "muted"} dot>{status ? status.echolink_reg_status : "Standby"}</Pill>}
+          right={<Pill tone={status && status.echolink_registered ? "ok" : (status && status.echolink_enabled ? "warn" : "muted")} dot>{status ? status.echolink_reg_status : "Standby"}</Pill>}
         >
-          <div style={{ marginBottom: 12 }}>
+          <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
               <input type="checkbox" checked={!!form.echolink_enabled} onChange={(e) => setForm((p) => ({ ...p, echolink_enabled: e.target.checked }))} disabled={!isAdmin} />
-              <b>Enable EchoLink Directory &amp; RTP Linking</b>
+              <b>Enable EchoLink Directory &amp; GSM Voice Linking</b>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "0.85rem" }}>
+              <input type="checkbox" checked={!!form.echolink_allow_inbound} onChange={(e) => setForm((p) => ({ ...p, echolink_allow_inbound: e.target.checked }))} disabled={!isAdmin} />
+              <span>Allow Inbound EchoLink Connections <span className="dim">(verified against live directory)</span></span>
             </label>
           </div>
           <div className="form-grid">
-            <Field label="EchoLink Callsign (-L / -R)">
-              <input type="text" className="inp mono" placeholder="e.g. N0CALL-L" value={form.echolink_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_callsign: e.target.value.toUpperCase() }))} disabled={!isAdmin} />
+            <Field label="Connection Mode (NAT / CGNAT Traversal)" hint="Auto Public Proxy uses official EchoLink proxies (TCP 8100) — no router port forwarding needed">
+              <select className="inp" value={form.echolink_mode || "proxy_auto"} onChange={(e) => setForm((p) => ({ ...p, echolink_mode: e.target.value }))} disabled={!isAdmin}>
+                <option value="proxy_auto">Auto Public Proxy (NAT / CGNAT / Field — Recommended)</option>
+                <option value="proxy_manual">Manual / Private EchoLink Proxy (TCP 8100)</option>
+                <option value="direct">Direct (Port Forward UDP 5198–5199)</option>
+              </select>
             </Field>
-            <Field label="EchoLink Node #">
-              <input type="text" className="inp mono" placeholder="e.g. 123456" value={form.echolink_node || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_node: e.target.value.replace(/[^0-9]/g, "") }))} disabled={!isAdmin} />
+            <Field
+              label="Auto-Discovered Node #"
+              hint={<span>Automatically discovered on login · <a href="https://www.echolink.org/validation/node_lookup.jsp" target="_blank" rel="noopener noreferrer" style={{ color: "var(--accent)" }}>Verify callsign</a></span>}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minHeight: 38 }}>
+                <Pill tone={status && status.echolink_discovered_node ? "ok" : "muted"} dot>
+                  {status && status.echolink_discovered_node ? `#${status.echolink_discovered_node}` : "Discovered automatically on login"}
+                </Pill>
+                {status && status.echolink_dir_count > 0 && (
+                  <Pill tone="info">{status.echolink_dir_count.toLocaleString()} stations</Pill>
+                )}
+              </div>
+            </Field>
+            <Field label="EchoLink Callsign (-L / -R or Base)">
+              <input type="text" className="inp mono" placeholder="e.g. N0CALL-L" value={form.echolink_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_callsign: e.target.value.toUpperCase() }))} disabled={!isAdmin} />
             </Field>
             <Field label="EchoLink Password (Write-Only)" hint={form.has_echolink_password ? "Stored securely in encrypted vault — leave blank to keep" : "Not yet configured"}>
               <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_echolink_password ? "•••••••• (encrypted — enter new to replace)" : "Enter EchoLink password"} value={elPw} onChange={(e) => setElPw(e.target.value)} disabled={!isAdmin} />
             </Field>
-            <Field label="Directory Server &amp; Location">
-              <input type="text" className="inp" value={form.echolink_location || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_location: e.target.value }))} placeholder="City, State · LibreSDR Hotspot" disabled={!isAdmin} />
+            <Field label="Directory Server">
+              <input type="text" className="inp mono" value={form.echolink_server || "servers.echolink.org"} onChange={(e) => setForm((p) => ({ ...p, echolink_server: e.target.value }))} disabled={!isAdmin} />
             </Field>
+            <Field label="Station Location / Banner">
+              <input type="text" className="inp" value={form.echolink_location || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_location: e.target.value }))} placeholder="City, State · LibreNode Hotspot" disabled={!isAdmin} />
+            </Field>
+            {(form.echolink_mode === "proxy_manual") && (
+              <>
+                <Field label="Manual Proxy Host &amp; Port">
+                  <div style={{ display: "flex", gap: 8, width: "100%" }}>
+                    <input type="text" className="inp mono" style={{ flex: "1 1 0", minWidth: 0 }} placeholder="proxy.example.org or IP" value={form.echolink_proxy_host || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_proxy_host: e.target.value }))} disabled={!isAdmin} />
+                    <input type="number" className="inp mono" style={{ width: 90, flexShrink: 0 }} value={form.echolink_proxy_port || 8100} onChange={(e) => setForm((p) => ({ ...p, echolink_proxy_port: Number(e.target.value) || 8100 }))} disabled={!isAdmin} />
+                  </div>
+                </Field>
+                <Field label="Proxy Password (Write-Only)" hint={form.has_echolink_proxy_password ? "Stored encrypted — leave blank to keep (or clear for PUBLIC)" : "Leave blank for PUBLIC"}>
+                  <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_echolink_proxy_password ? "•••••••• (encrypted)" : "PUBLIC"} value={elProxyPw} onChange={(e) => setElProxyPw(e.target.value)} disabled={!isAdmin} />
+                </Field>
+              </>
+            )}
           </div>
+          {status && status.echolink_enabled && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+              {status.echolink_proxy_connected && (
+                <Pill tone="ok" dot>Proxy: {status.echolink_proxy_name} ({status.echolink_proxy_addr})</Pill>
+              )}
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await fetch(aslApiBase() + "/api/allstar/echolink/reconnect", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
+                    setMsg("Triggered EchoLink proxy rotation & directory reconnect.");
+                  } catch (e) {}
+                  setBusy(false);
+                }}
+              >
+                {form.echolink_mode === "proxy_auto" ? "Rotate Proxy & Reconnect" : "Reconnect EchoLink"}
+              </button>
+              {form.has_echolink_proxy_password && (
+                <button type="button" className="btn ghost sm" disabled={busy} onClick={() => saveCreds({ clear_echolink_proxy_password: true })}>Reset Proxy PW to PUBLIC</button>
+              )}
+            </div>
+          )}
         </Card>
 
         {isAdmin && (
@@ -1240,7 +1304,7 @@ function AllstarLinksPage({ isAdmin }) {
         )}
 
         {/* USB Wi-Fi Dongle Helper */}
-        <Card title="USB Wi-Fi Dongle (Portable Hotspot)" sub="Optional wlan0 adapter via LibreSDR USB-OTG (RT5370 / RTL8192CU / RTL8188EU)" className="span-5">
+        <Card title="USB Wi-Fi Dongle (Portable Hotspot)" sub="Optional wlan0 adapter via SDR USB-OTG (RT5370 / RTL8192CU / RTL8188EU)" className="span-5">
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
             <Pill tone={wifi && wifi.present ? (wifi.state === "COMPLETED" ? "ok" : "warn") : "muted"} dot>
               {wifi && wifi.present ? `wlan0: ${wifi.state}${wifi.ssid ? ` (${wifi.ssid})` : ""}${wifi.ip ? ` · ${wifi.ip}` : ""}` : "No USB Wi-Fi dongle detected (using Ethernet / USB)"}
