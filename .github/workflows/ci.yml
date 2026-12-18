@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            verilator build-essential gcc-arm-linux-gnueabihf curl nodejs npm
+            verilator build-essential gcc-arm-linux-gnueabihf libc6-dev-armhf-cross curl nodejs npm
 
       - name: Install esbuild for web bundle
         run: npm install --prefix web esbuild
