@@ -629,6 +629,29 @@ function AllstarRfPage({ isAdmin }) {
     }
   }, [cfg]);
 
+  const loadProxies = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/echolink/proxies", { cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false) });
+      const j = await r.json().catch(() => ({}));
+      if (j && j.ok) {
+        setElProxies(j.proxies || []);
+        setElProxyTotal(j.total_ready || 0);
+      }
+    } catch (e) {}
+  };
+
+  const scanProxies = async () => {
+    setScanBusy(true); setShowProxies(true);
+    try {
+      await fetch(aslApiBase() + "/api/allstar/echolink/scan_proxies", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
+      setTimeout(() => { loadProxies(); setScanBusy(false); }, 2500);
+    } catch (e) { setScanBusy(false); }
+  };
+
+  useAslE(() => {
+    if (showProxies) loadProxies();
+  }, [showProxies]);
+
   if (!form) {
     return <div className="page"><Card title="RF &amp; Audio Configuration" className="span-12"><div className="dim">Loading AllStar RF configuration...</div></Card></div>;
   }
@@ -1058,6 +1081,10 @@ function AllstarLinksPage({ isAdmin }) {
   const [aslPw, setAslPw] = useAslS("");
   const [elPw, setElPw] = useAslS("");
   const [elProxyPw, setElProxyPw] = useAslS("");
+  const [elProxies, setElProxies] = useAslS([]);
+  const [elProxyTotal, setElProxyTotal] = useAslS(0);
+  const [showProxies, setShowProxies] = useAslS(false);
+  const [scanBusy, setScanBusy] = useAslS(false);
   const [favLabel, setFavLabel] = useAslS("");
   const [favNet, setFavNet] = useAslS("allstar");
   const [favNode, setFavNode] = useAslS("");
@@ -1078,6 +1105,29 @@ function AllstarLinksPage({ isAdmin }) {
       .then((j) => { if (j && j.ok) setWifi(j); })
       .catch(() => {});
   }, []);
+
+  const loadProxies = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/echolink/proxies", { cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false) });
+      const j = await r.json().catch(() => ({}));
+      if (j && j.ok) {
+        setElProxies(j.proxies || []);
+        setElProxyTotal(j.total_ready || 0);
+      }
+    } catch (e) {}
+  };
+
+  const scanProxies = async () => {
+    setScanBusy(true); setShowProxies(true);
+    try {
+      await fetch(aslApiBase() + "/api/allstar/echolink/scan_proxies", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
+      setTimeout(() => { loadProxies(); setScanBusy(false); }, 2500);
+    } catch (e) { setScanBusy(false); }
+  };
+
+  useAslE(() => {
+    if (showProxies) loadProxies();
+  }, [showProxies]);
 
   if (!form) {
     return <div className="page"><Card title="AllStar &amp; EchoLink Credentials" className="span-12"><div className="dim">Loading node credentials...</div></Card></div>;
@@ -1194,10 +1244,10 @@ function AllstarLinksPage({ isAdmin }) {
             </label>
           </div>
           <div className="form-grid">
-            <Field label="Connection Mode (NAT / CGNAT Traversal)" hint="Auto Public Proxy uses official EchoLink proxies (TCP 8100) — no router port forwarding needed">
+            <Field label="Connection Mode (NAT / CGNAT Traversal)" hint="Auto Public Proxy probes EchoLink's live public proxy pool (including 44net/AMPRNet servers) for lowest ping &amp; least congestion. Note: EchoLink's proprietary iOS/Android Relay protocol is closed to third-party software.">
               <select className="inp" value={form.echolink_mode || "proxy_auto"} onChange={(e) => setForm((p) => ({ ...p, echolink_mode: e.target.value }))} disabled={!isAdmin}>
-                <option value="proxy_auto">Auto Public Proxy (NAT / CGNAT / Field — Recommended)</option>
-                <option value="proxy_manual">Manual / Private EchoLink Proxy (TCP 8100)</option>
+                <option value="proxy_auto">Auto Public Proxy — Lowest Ping &amp; Least Congested (NAT/CGNAT)</option>
+                <option value="proxy_manual">Manual / Picked Public or Private Proxy (TCP 8100)</option>
                 <option value="direct">Direct (Port Forward UDP 5198–5199)</option>
               </select>
             </Field>
@@ -1240,11 +1290,19 @@ function AllstarLinksPage({ isAdmin }) {
               </>
             )}
           </div>
-          {status && status.echolink_enabled && (
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-              {status.echolink_proxy_connected && (
-                <Pill tone="ok" dot>Proxy: {status.echolink_proxy_name} ({status.echolink_proxy_addr})</Pill>
-              )}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+            {status && status.echolink_proxy_connected && (
+              <Pill tone="ok" dot>
+                Proxy: {status.echolink_proxy_name} ({status.echolink_proxy_addr}{status.echolink_proxy_rtt_ms > 0 ? ` · ${status.echolink_proxy_rtt_ms} ms` : ""})
+              </Pill>
+            )}
+            <button type="button" className="btn ghost sm" disabled={scanBusy} onClick={scanProxies}>
+              {scanBusy || (status && status.echolink_proxy_scanning) ? "Probing Lowest-Ping Proxies..." : "Scan Public Proxies (Ping)"}
+            </button>
+            <button type="button" className="btn ghost sm" onClick={() => setShowProxies((v) => !v)}>
+              {showProxies ? "Hide Proxy List" : `Browse Public Proxies${elProxyTotal > 0 ? ` (${elProxyTotal})` : ""}`}
+            </button>
+            {status && status.echolink_enabled && (
               <button
                 type="button"
                 className="btn ghost sm"
@@ -1260,9 +1318,55 @@ function AllstarLinksPage({ isAdmin }) {
               >
                 {form.echolink_mode === "proxy_auto" ? "Rotate Proxy & Reconnect" : "Reconnect EchoLink"}
               </button>
-              {form.has_echolink_proxy_password && (
-                <button type="button" className="btn ghost sm" disabled={busy} onClick={() => saveCreds({ clear_echolink_proxy_password: true })}>Reset Proxy PW to PUBLIC</button>
-              )}
+            )}
+            {form.has_echolink_proxy_password && (
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => saveCreds({ clear_echolink_proxy_password: true })}>Reset Proxy PW to PUBLIC</button>
+            )}
+          </div>
+          {showProxies && (
+            <div style={{ marginTop: 12, maxHeight: 260, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 8 }}>
+              <table className="tbl" style={{ fontSize: "0.78rem" }}>
+                <thead>
+                  <tr>
+                    <th>Public Proxy</th>
+                    <th>Host:Port</th>
+                    <th>Ping</th>
+                    <th>Load / Notes</th>
+                    {isAdmin && <th></th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {elProxies.length === 0 ? (
+                    <tr><td colSpan={isAdmin ? 5 : 4} className="dim" style={{ textAlign: "center", padding: 12 }}>Click "Scan Public Proxies (Ping)" to interrogate live Ready proxies for lowest latency.</td></tr>
+                  ) : elProxies.map((px, idx) => (
+                    <tr key={`${px.host}:${px.port}:${idx}`}>
+                      <td><b>{px.name}</b>{!px.allows_link && <span className="dim"> (users)</span>}</td>
+                      <td className="mono">{px.host}:{px.port}</td>
+                      <td className="mono">
+                        {px.rtt_ms > 0 ? <Pill tone={px.rtt_ms < 80 ? "ok" : (px.rtt_ms < 160 ? "warn" : "muted")}>{px.rtt_ms} ms</Pill> : <span className="dim">—</span>}
+                      </td>
+                      <td className="dim" style={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={px.comment}>
+                        {px.load_max > 0 ? `[${px.load_used}/${px.load_max} · ${px.load_pct}%] ` : ""}{px.comment || "Ready"}
+                      </td>
+                      {isAdmin && (
+                        <td>
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setForm((p) => ({ ...p, echolink_mode: "proxy_manual", echolink_proxy_host: px.host, echolink_proxy_port: px.port }));
+                              saveCreds({ echolink_mode: "proxy_manual", echolink_proxy_host: px.host, echolink_proxy_port: px.port, clear_echolink_proxy_password: true });
+                            }}
+                          >
+                            Use
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </Card>
@@ -1344,6 +1448,29 @@ function AllstarDtmfPage({ isAdmin }) {
   useAslE(() => {
     if (cfg && !form) setForm({ ...cfg });
   }, [cfg]);
+
+  const loadProxies = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/echolink/proxies", { cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false) });
+      const j = await r.json().catch(() => ({}));
+      if (j && j.ok) {
+        setElProxies(j.proxies || []);
+        setElProxyTotal(j.total_ready || 0);
+      }
+    } catch (e) {}
+  };
+
+  const scanProxies = async () => {
+    setScanBusy(true); setShowProxies(true);
+    try {
+      await fetch(aslApiBase() + "/api/allstar/echolink/scan_proxies", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
+      setTimeout(() => { loadProxies(); setScanBusy(false); }, 2500);
+    } catch (e) { setScanBusy(false); }
+  };
+
+  useAslE(() => {
+    if (showProxies) loadProxies();
+  }, [showProxies]);
 
   if (!form) {
     return <div className="page"><Card title="DTMF Commands &amp; Macros" className="span-12"><div className="dim">Loading DTMF configuration...</div></Card></div>;

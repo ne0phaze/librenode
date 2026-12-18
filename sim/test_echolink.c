@@ -155,29 +155,35 @@ static void* mock_proxy_thread(void* arg) {
 int main(void) {
     printf("=== LibreNode EchoLink Directory, Proxy & GSM Verification ===\n");
 
-    // 1. Verify proxylist.jsp HTML parser (Ready vs Busy + "no -L" filter)
+    // 1. Verify proxylist.jsp HTML parser (Ready vs Busy + "no -L" filter + [used/max] load + node_lookup.jsp)
     const char* sample_html =
         "<tr class=\"normal-row\"><td>BUSY1&nbsp;</td><td>198.51.100.1&nbsp;</td><td>8100&nbsp;</td><td>12:00&nbsp;</td><td><font color=\"Red\">Busy&nbsp;</font></td><td>1.2.3&nbsp;</td><td>Busy</td></tr>"
         "<tr class=\"normal-row\"><td>NOLINK&nbsp;</td><td>198.51.100.2&nbsp;</td><td>8100&nbsp;</td><td>12:00&nbsp;</td><td><font color=\"Green\">Ready&nbsp;</font></td><td>1.2.3&nbsp;</td><td>no -L or -R&nbsp;</td></tr>"
-        "<tr class=\"normal-row\"><td>GOODPX&nbsp;</td><td>198.51.100.3&nbsp;</td><td>8101&nbsp;</td><td>12:00&nbsp;</td><td><font color=\"Green\">Ready&nbsp;</font></td><td>1.2.3&nbsp;</td><td>Open Proxy&nbsp;</td></tr>";
+        "<tr class=\"normal-row\"><td>GOODPX&nbsp;</td><td>198.51.100.3&nbsp;</td><td>8101&nbsp;</td><td>12:00&nbsp;</td><td><font color=\"Green\">Ready&nbsp;</font></td><td>1.2.3&nbsp;</td><td>Open Proxy [11/30] no restrictions&nbsp;</td></tr>";
     ElProxyInfo px[8];
     int pcnt = el_parse_proxylist_html(sample_html, px, 8);
     assert(pcnt == 2);
     assert(strcmp(px[0].name, "NOLINK") == 0 && px[0].allows_link == 0 && px[0].port == 8100);
     assert(strcmp(px[1].name, "GOODPX") == 0 && px[1].allows_link == 1 && px[1].port == 8101);
-    printf("[1/4] PASS: proxylist.jsp parser filtered Busy rows & flagged 'no -L/-R' proxies.\n");
+    assert(px[1].load_used == 11 && px[1].load_max == 30 && px[1].load_pct == 36 && px[1].unrestricted == 1);
+    char lnode[24] = "";
+    assert(el_parse_node_lookup_html("<tr><td>*ECHOTEST*</td><td align=\"right\">9999</td></tr>", "*ECHOTEST*", lnode, sizeof(lnode)) == 0);
+    assert(strcmp(lnode, "9999") == 0);
+    printf("[1/4] PASS: proxylist.jsp parser (Ready, no -L/-R, [11/30] congestion) & node_lookup.jsp parser verified.\n");
 
-    // 2. Verify RTCP SDES / BYE framing
+    // 2. Verify EchoLink RTP v3 (0xC0/0xC1) RTCP SDES / BYE framing
     uint8_t sdes[192], bye[64];
     int slen = el_build_sdes_pkt(sdes, sizeof(sdes), "N0TEST-L", "Bench");
     int blen = el_build_bye_pkt(bye, sizeof(bye));
     int is_sdes = 0, is_bye = 0;
     char parsed_cs[24] = "";
     assert(slen > 32 && (slen % 4) == 0);
+    assert(sdes[0] == 0xC0 && sdes[8] == 0xC1); // RTP_VERSION=3 required by EchoLink!
+    assert(bye[0] == 0xC0 && bye[8] == 0xC1);
     assert(el_parse_rtcp_pkt(sdes, slen, &is_sdes, &is_bye, parsed_cs, sizeof(parsed_cs)) == 0);
     assert(is_sdes == 1 && is_bye == 0 && strcmp(parsed_cs, "N0TEST-L") == 0);
     assert(el_parse_rtcp_pkt(bye, blen, &is_sdes, &is_bye, NULL, 0) == 0 && is_bye == 1);
-    printf("[2/4] PASS: RTCP compound RR+SDES (callsign=%s, %d B) & BYE (%d B) verified.\n", parsed_cs, slen, blen);
+    printf("[2/4] PASS: EchoLink RTCP v3 (0xC0/0xC1) RR+SDES (callsign=%s, %d B) & BYE (%d B) verified.\n", parsed_cs, slen, blen);
 
     // 3. Spin up local loopback Mock EchoLink Proxy + Directory + EchoTest
     MockProxy mp;

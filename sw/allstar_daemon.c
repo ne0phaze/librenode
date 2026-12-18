@@ -852,11 +852,13 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     allstar_json_esc(d->cfg.allstar_callsign, e_cs, sizeof(e_cs));
     allstar_json_esc(d->cfg.echolink_callsign, e_elcs, sizeof(e_elcs));
     allstar_json_esc(d->cfg.echolink_mode, e_elmode, sizeof(e_elmode));
-    int el_dir_cnt = 0, el_px_conn = 0;
+    int el_dir_cnt = 0, el_px_conn = 0, el_px_rtt = -1, el_px_scan = 0;
     char el_disc_raw[24] = "", el_pxn_raw[48] = "", el_pxa_raw[80] = "", el_smsg_raw[160] = "";
     pthread_mutex_lock(&d->net.el.lock);
     el_dir_cnt = d->net.el.dir_count;
     el_px_conn = d->net.el.proxy_connected;
+    el_px_rtt  = d->net.el.active_proxy_rtt_ms;
+    el_px_scan = d->net.el.proxy_scanning;
     snprintf(el_disc_raw, sizeof(el_disc_raw), "%s", d->net.el.discovered_node);
     snprintf(el_pxn_raw, sizeof(el_pxn_raw), "%s", d->net.el.active_proxy_name);
     snprintf(el_pxa_raw, sizeof(el_pxa_raw), "%s", d->net.el.active_proxy_addr);
@@ -937,7 +939,8 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         "\"allstar_registered\":%s,\"allstar_reg_status\":\"%s\","
         "\"echolink_enabled\":%s,\"echolink_mode\":\"%s\",\"echolink_callsign\":\"%s\","
         "\"echolink_discovered_node\":\"%s\",\"echolink_dir_count\":%d,"
-        "\"echolink_proxy_connected\":%s,\"echolink_proxy_name\":\"%s\",\"echolink_proxy_addr\":\"%s\","
+        "\"echolink_proxy_connected\":%s,\"echolink_proxy_rtt_ms\":%d,\"echolink_proxy_scanning\":%s,"
+        "\"echolink_proxy_name\":\"%s\",\"echolink_proxy_addr\":\"%s\","
         "\"echolink_server_msg\":\"%s\","
         "\"echolink_registered\":%s,\"echolink_reg_status\":\"%s\","
         "\"status_msg\":\"%s\",\"links\":[",
@@ -963,7 +966,7 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         d->net.iax_registered ? "true" : "false", e_iax,
         d->cfg.echolink_enabled ? "true" : "false", e_elmode, e_elcs,
         e_eldisc, el_dir_cnt,
-        el_px_conn ? "true" : "false", e_elpxn, e_elpxa,
+        el_px_conn ? "true" : "false", el_px_rtt, el_px_scan ? "true" : "false", e_elpxn, e_elpxa,
         e_elsrvmsg,
         d->net.el_registered ? "true" : "false", e_el,
         e_msg);
@@ -1935,24 +1938,38 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "ECHOLINK_RECONN", "Triggered EchoLink proxy/directory reconnect");
             send_http_json(cfd, 200, "OK", "{\"ok\":true}");
         }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/echolink/scan_proxies") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+            el_client_trigger_proxy_scan(&g_asl.net.el);
+            send_http_json(cfd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/echolink/proxies") == 0) {
-        char* j = (char*)malloc(16384);
+        char* j = (char*)malloc(24576);
         if (j) {
-            size_t pos = (size_t)snprintf(j, 16384, "{\"ok\":true,\"proxies\":[");
             pthread_mutex_lock(&g_asl.net.el.lock);
+            int total_ready = g_asl.net.el.proxy_cnt;
+            int scanning = g_asl.net.el.proxy_scanning;
+            size_t pos = (size_t)snprintf(j, 24576, "{\"ok\":true,\"total_ready\":%d,\"scanning\":%s,\"proxies\":[",
+                                          total_ready, scanning ? "true" : "false");
             int emitted = 0;
-            for (int i = 0; i < g_asl.net.el.proxy_cnt && pos + 256 < 16384; ++i) {
+            for (int i = 0; i < g_asl.net.el.proxy_cnt && emitted < 30 && pos + 320 < 24576; ++i) {
                 const ElProxyInfo* pi = &g_asl.net.el.proxies[i];
                 char en[64], eh[128], ec[160];
                 allstar_json_esc(pi->name, en, sizeof(en));
                 allstar_json_esc(pi->host, eh, sizeof(eh));
                 allstar_json_esc(pi->comment, ec, sizeof(ec));
-                pos += (size_t)snprintf(j + pos, 16384 - pos,
-                    "%s{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"allows_link\":%s,\"comment\":\"%s\"}",
-                    emitted++ ? "," : "", en, eh, (unsigned)pi->port, pi->allows_link ? "true" : "false", ec);
+                pos += (size_t)snprintf(j + pos, 24576 - pos,
+                    "%s{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"rtt_ms\":%d,"
+                    "\"load_used\":%d,\"load_max\":%d,\"load_pct\":%d,"
+                    "\"allows_link\":%s,\"unrestricted\":%s,\"comment\":\"%s\"}",
+                    emitted++ ? "," : "", en, eh, (unsigned)pi->port, pi->rtt_ms,
+                    pi->load_used, pi->load_max, pi->load_pct,
+                    pi->allows_link ? "true" : "false", pi->unrestricted ? "true" : "false", ec);
             }
             pthread_mutex_unlock(&g_asl.net.el.lock);
-            snprintf(j + pos, 16384 - pos, "]}");
+            snprintf(j + pos, 24576 - pos, "]}");
             send_http_json(cfd, 200, "OK", j);
             free(j);
         }

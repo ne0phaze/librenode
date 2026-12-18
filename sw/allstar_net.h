@@ -1489,8 +1489,9 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                 } else {
                     char amsg[160];
                     snprintf(amsg, sizeof(amsg),
-                             "EchoLink %.23s (#%.15s) did not respond — try Auto Public Proxy if behind NAT/CGNAT",
+                             "EchoLink %.23s (#%.15s) did not respond — try Rotate Proxy or Auto Public Proxy if behind NAT/CGNAT",
                              p->callsign, p->node);
+                    fprintf(stderr, "echolink: RTCP SDES TIMEOUT -> %s (#%s) after 5 attempts\n", p->callsign, p->node);
                     asl_set_link_alert(net, amsg);
                     asl_codec_ctx_destroy(&p->codec_ctx);
                     p->active = 0;
