@@ -64,7 +64,7 @@ static void* mock_proxy_thread(void* arg) {
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     // 1. Send 8-byte ASCII nonce
-    const char nonce[8] = "A1B2C3D4";
+    const char nonce[] = "A1B2C3D4";
     if (write(cfd, nonce, 8) != 8) { close(cfd); return NULL; }
 
     // 2. Read "<CALLSIGN>\n" + 16-byte raw MD5(UPPER("MyProxyPw") + nonce)
