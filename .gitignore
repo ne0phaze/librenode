@@ -1,7 +1,9 @@
 build/
 dist/
+sim/librenode_daemon
 sim/allstar_daemon
 sim/test_allstar_codecs
+sw/librenode_daemon_arm
 sw/allstar_daemon_arm
 web/node_modules/
 *.o
