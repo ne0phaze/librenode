@@ -1343,7 +1343,13 @@ function AllstarLinksPage({ isAdmin }) {
                       <td><b>{px.name}</b>{!px.allows_link && <span className="dim"> (users)</span>}</td>
                       <td className="mono">{px.host}:{px.port}</td>
                       <td className="mono">
-                        {px.rtt_ms > 0 ? <Pill tone={px.rtt_ms < 80 ? "ok" : (px.rtt_ms < 160 ? "warn" : "muted")}>{px.rtt_ms} ms</Pill> : <span className="dim">—</span>}
+                        {px.accessible === false ? (
+                          <Pill tone="bad">{px.fail_reason || "Inaccessible"}</Pill>
+                        ) : px.rtt_ms > 0 ? (
+                          <Pill tone={px.rtt_ms < 80 ? "ok" : (px.rtt_ms < 160 ? "warn" : "muted")}>{px.rtt_ms} ms</Pill>
+                        ) : (
+                          <span className="dim">—</span>
+                        )}
                       </td>
                       <td className="dim" style={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={px.comment}>
                         {px.load_max > 0 ? `[${px.load_used}/${px.load_max} · ${px.load_pct}%] ` : ""}{px.comment || "Ready"}

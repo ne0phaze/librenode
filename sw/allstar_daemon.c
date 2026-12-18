@@ -1954,19 +1954,23 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             size_t pos = (size_t)snprintf(j, 24576, "{\"ok\":true,\"total_ready\":%d,\"scanning\":%s,\"proxies\":[",
                                           total_ready, scanning ? "true" : "false");
             int emitted = 0;
-            for (int i = 0; i < g_asl.net.el.proxy_cnt && emitted < 30 && pos + 320 < 24576; ++i) {
+            time_t now_px = time(NULL);
+            for (int i = 0; i < g_asl.net.el.proxy_cnt && emitted < 30 && pos + 360 < 24576; ++i) {
                 const ElProxyInfo* pi = &g_asl.net.el.proxies[i];
-                char en[64], eh[128], ec[160];
+                char en[64], eh[128], ec[160], ef[64];
                 allstar_json_esc(pi->name, en, sizeof(en));
                 allstar_json_esc(pi->host, eh, sizeof(eh));
                 allstar_json_esc(pi->comment, ec, sizeof(ec));
+                allstar_json_esc(pi->fail_reason, ef, sizeof(ef));
+                int is_bad = (pi->bad_until > now_px) ? 1 : 0;
                 pos += (size_t)snprintf(j + pos, 24576 - pos,
                     "%s{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"rtt_ms\":%d,"
                     "\"load_used\":%d,\"load_max\":%d,\"load_pct\":%d,"
-                    "\"allows_link\":%s,\"unrestricted\":%s,\"comment\":\"%s\"}",
+                    "\"allows_link\":%s,\"unrestricted\":%s,\"accessible\":%s,\"fail_reason\":\"%s\",\"comment\":\"%s\"}",
                     emitted++ ? "," : "", en, eh, (unsigned)pi->port, pi->rtt_ms,
                     pi->load_used, pi->load_max, pi->load_pct,
-                    pi->allows_link ? "true" : "false", pi->unrestricted ? "true" : "false", ec);
+                    pi->allows_link ? "true" : "false", pi->unrestricted ? "true" : "false",
+                    is_bad ? "false" : "true", is_bad ? ef : "", ec);
             }
             pthread_mutex_unlock(&g_asl.net.el.lock);
             snprintf(j + pos, 24576 - pos, "]}");

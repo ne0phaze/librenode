@@ -169,7 +169,16 @@ int main(void) {
     char lnode[24] = "";
     assert(el_parse_node_lookup_html("<tr><td>*ECHOTEST*</td><td align=\"right\">9999</td></tr>", "*ECHOTEST*", lnode, sizeof(lnode)) == 0);
     assert(strcmp(lnode, "9999") == 0);
-    printf("[1/4] PASS: proxylist.jsp parser (Ready, no -L/-R, [11/30] congestion) & node_lookup.jsp parser verified.\n");
+    // Verify 60-col space-padded directory error banner collapses cleanly
+    const char* err_dir =
+        "@@@\n2\n"
+        " \nINCORRECT PASSWORD                                       \n0\n127.0.0.1\n"
+        " \nPlease check the password and try again.                 \n0\n127.0.0.1\n"
+        "+++\n";
+    char emsg[160] = "";
+    assert(el_parse_station_list(err_dir, "N0TEST-L", NULL, 0, NULL, 0, emsg, sizeof(emsg)) == 0);
+    assert(strcmp(emsg, "INCORRECT PASSWORD Please check the password and try again.") == 0);
+    printf("[1/4] PASS: proxylist.jsp parser (Ready, no -L/-R, [11/30]), banner collapse & node_lookup.jsp verified.\n");
 
     // 2. Verify EchoLink RTP v3 (0xC0/0xC1) RTCP SDES / BYE framing
     uint8_t sdes[192], bye[64];
