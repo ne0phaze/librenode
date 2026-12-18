@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build a single self-contained SDR-AllStar HTML web dashboard.
+Build a single self-contained LibreNode HTML web dashboard.
 Zero external runtime dependencies: React, CSS, and transpiled JSX are inlined
 so the UI works completely offline directly from the SDR board.
 
@@ -51,7 +51,7 @@ out = [
     "<!DOCTYPE html>\n<html>\n<head>\n",
     '<meta charset="utf-8">\n',
     '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n',
-    "<title>SDR-AllStar</title>\n",
+    "<title>LibreNode</title>\n",
     '<link rel="icon" href="data:,">\n',
     "<style>\n",
     read_text("styles.css"),

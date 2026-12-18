@@ -119,7 +119,7 @@ static int test_codec_snr(void) {
 }
 
 int main(void) {
-    printf("=== SDR-AllStar 7-Codec & Crypto Verification ===\n");
+    printf("=== LibreNode 7-Codec & Crypto Verification ===\n");
     if (test_sha256_nist() != 0) return 1;
     if (test_codec_priority() != 0) return 1;
     if (test_codec_snr() != 0) return 1;

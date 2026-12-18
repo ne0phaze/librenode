@@ -1,25 +1,25 @@
 #!/bin/sh
 # ============================================================================
-# /etc/init.d/S99allstar — Start SDR-AllStar FPGA Hotspot Daemon on Boot
+# /etc/init.d/S99librenode — Start LibreNode FPGA RF Hotspot Daemon on Boot
 # ============================================================================
-DAEMON=/usr/bin/allstar_daemon
-UI_HTML=/usr/share/sdr-allstar/index.html
-CFG_DIR=/boot/allstar
+DAEMON=/usr/bin/librenode_daemon
+UI_HTML=/usr/share/librenode/index.html
+CFG_DIR=/boot/librenode
 CRT="$CFG_DIR/server.crt"
 KEY="$CFG_DIR/server.key"
-PIDFILE=/var/run/allstar_daemon.pid
-TLS_PIDS=/tmp/allstar_tls.pids
-LOGFILE=/tmp/allstar_daemon.log
-PORT="${ALLSTAR_HTTP_PORT:-80}"
-TLS_BACKEND_PORT="${ALLSTAR_TLS_BACKEND_PORT:-8091}"
+PIDFILE=/var/run/librenode_daemon.pid
+TLS_PIDS=/tmp/librenode_tls.pids
+LOGFILE=/tmp/librenode_daemon.log
+PORT="${LIBRENODE_HTTP_PORT:-80}"
+TLS_BACKEND_PORT="${LIBRENODE_TLS_BACKEND_PORT:-8091}"
 
-# Restore persistent binaries from /boot/allstar on volatile ramfs Linux images
-if [ ! -x "$DAEMON" ] && [ -x "$CFG_DIR/allstar_daemon" ]; then
-    cp "$CFG_DIR/allstar_daemon" "$DAEMON"
+# Restore persistent binaries from /boot/librenode on volatile ramfs Linux images
+if [ ! -x "$DAEMON" ] && [ -x "$CFG_DIR/librenode_daemon" ]; then
+    cp "$CFG_DIR/librenode_daemon" "$DAEMON"
     chmod +x "$DAEMON"
 fi
 if [ ! -f "$UI_HTML" ] && [ -f "$CFG_DIR/index.html" ]; then
-    mkdir -p /usr/share/sdr-allstar
+    mkdir -p /usr/share/librenode
     cp "$CFG_DIR/index.html" "$UI_HTML"
 fi
 
@@ -29,14 +29,14 @@ ensure_cert() {
         if command -v openssl >/dev/null 2>&1; then
             openssl req -x509 -newkey rsa:2048 -nodes \
                 -keyout "$KEY" -out "$CRT" -days 3650 \
-                -subj "/CN=sdr-allstar.local/O=SDR-AllStar" >/dev/null 2>&1 || true
+                -subj "/CN=librenode.local/O=LibreNode" >/dev/null 2>&1 || true
             chmod 600 "$KEY" 2>/dev/null || true
         fi
     fi
 }
 
 write_openssl_cnf() {
-    cat > /tmp/allstar_openssl.cnf << 'EOF'
+    cat > /tmp/librenode_openssl.cnf << 'EOF'
 openssl_conf = default_conf
 [default_conf]
 ssl_conf = ssl_sect
@@ -63,11 +63,11 @@ start_tls() {
     ensure_cert
     if command -v socat >/dev/null 2>&1 && [ -s "$CRT" ] && [ -s "$KEY" ]; then
         write_openssl_cnf
-        OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+        OPENSSL_CONF=/tmp/librenode_openssl.cnf socat \
             OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
             "TCP:127.0.0.1:$TLS_BACKEND_PORT,nodelay" >/dev/null 2>&1 </dev/null &
         echo "$!" >> "$TLS_PIDS"
-        OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+        OPENSSL_CONF=/tmp/librenode_openssl.cnf socat \
             OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
             "TCP:127.0.0.1:$TLS_BACKEND_PORT,nodelay" >/dev/null 2>&1 </dev/null &
         echo "$!" >> "$TLS_PIDS"
@@ -75,9 +75,9 @@ start_tls() {
 }
 
 start() {
-    echo "Starting SDR-AllStar daemon on HTTP :$PORT and HTTPS :443/:8489..."
+    echo "Starting LibreNode daemon on HTTP :$PORT and HTTPS :443/:8489..."
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-        echo "allstar_daemon already running."
+        echo "librenode_daemon already running."
         return 0
     fi
     start_tls
@@ -86,13 +86,13 @@ start() {
 }
 
 stop() {
-    echo "Stopping SDR-AllStar daemon..."
+    echo "Stopping LibreNode daemon..."
     stop_tls
     if [ -f "$PIDFILE" ]; then
         kill "$(cat "$PIDFILE")" 2>/dev/null || true
         rm -f "$PIDFILE"
     fi
-    killall allstar_daemon 2>/dev/null || true
+    killall librenode_daemon 2>/dev/null || true
 }
 
 case "$1" in

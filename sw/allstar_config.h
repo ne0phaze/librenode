@@ -3,9 +3,9 @@
 // RF Channel Presets, Favorite Nodes & User-Programmable DTMF Macros
 // ============================================================================
 // Security guarantees:
-//   - Stored at /boot/allstar/config.json (or $ALLSTAR_CFG_DIR) with 0600
+//   - Stored at /boot/librenode/config.json (or $LIBRENODE_CFG_DIR) with 0600
 //   - AllStar & EchoLink passwords are encrypted at rest with a device-bound
-//     256-bit key (/boot/allstar/.vault_key, 0600) using SHA-256 CTR +
+//     256-bit key (/boot/librenode/.vault_key, 0600) using SHA-256 CTR +
 //     random 128-bit IV ("enc:v1:<iv_hex>:<ct_hex>")
 //   - Plaintext passwords are NEVER returned by GET API responses (only
 //     has_allstar_password / has_echolink_password booleans)
@@ -141,11 +141,12 @@ typedef struct {
 } AllstarConfig;
 
 static const char* allstar_cfg_dir(void) {
-    const char* env = getenv("ALLSTAR_CFG_DIR");
+    const char* env = getenv("LIBRENODE_CFG_DIR");
+    if (!env || !env[0]) env = getenv("ALLSTAR_CFG_DIR");
     if (env && env[0]) return env;
-    if (access("/boot", W_OK) == 0) return "/boot/allstar";
-    if (access("/etc/sdr-allstar", W_OK) == 0) return "/etc/sdr-allstar";
-    return "/tmp/sdr_allstar";
+    if (access("/boot", W_OK) == 0) return "/boot/librenode";
+    if (access("/etc/librenode", W_OK) == 0) return "/etc/librenode";
+    return "/tmp/librenode";
 }
 
 static void allstar_json_esc(const char* src, char* dst, size_t sz) {

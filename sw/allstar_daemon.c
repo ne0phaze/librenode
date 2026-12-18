@@ -1,5 +1,5 @@
 // ============================================================================
-// allstar_daemon.c — Standalone LibreSDR FPGA AllStar / EchoLink Hotspot Daemon
+// allstar_daemon.c — LibreNode Standalone FPGA RF Hotspot Daemon (Zynq-7020 / AD936x)
 // ============================================================================
 // Drives our Full-DSP Zynq-7020 NBFM FPGA core (rtl/allstar_fm_axi.v @ 0x43C50000)
 // and provides a complete SHARI-like simplex/split hotspot experience:
@@ -1038,7 +1038,7 @@ static char g_html_path[256] = "";
 static void send_http_html_file(int fd, const char* fpath) {
     FILE* f = (fpath && fpath[0]) ? fopen(fpath, "rb") : NULL;
     if (!f) {
-        const char* fallback = "<!doctype html><html><body style='background:#151618;color:#eee;font-family:sans-serif;padding:24px'><h2>SDR-AllStar Daemon Running</h2><p>Web UI HTML not found. Pass <code>-H /path/to/index.html</code> or run <code>make web</code>.</p></body></html>";
+        const char* fallback = "<!doctype html><html><body style='background:#151618;color:#eee;font-family:sans-serif;padding:24px'><h2>LibreNode Daemon Running</h2><p>Web UI HTML not found. Pass <code>-H /path/to/index.html</code> or run <code>make web</code>.</p></body></html>";
         char hdr[256];
         size_t blen = strlen(fallback);
         int hl = snprintf(hdr, sizeof(hdr),
@@ -1277,7 +1277,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                     asl_access_log(client_ip, matched_user, matched_role, "LOGIN_OK", is_https ? "HTTPS login" : "HTTP login");
                     char cookie_hdr[256], resp[256];
                     snprintf(cookie_hdr, sizeof(cookie_hdr),
-                             "Set-Cookie: asl_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
+                             "Set-Cookie: librenode_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
                              tok, is_https ? "; Secure" : "", ttl);
                     snprintf(resp, sizeof(resp),
                              "{\"ok\":true,\"token\":\"%s\",\"username\":\"%s\",\"role\":\"%s\",\"expires_in\":%ld}",
@@ -1351,7 +1351,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         }
         if (req_user[0]) asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "LOGOUT", "User signed out");
         send_http_json_cookie(cfd, 200, "OK", "{\"ok\":true}",
-                              "Set-Cookie: asl_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n");
+                              "Set-Cookie: librenode_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n");
     } else if (!req_authed) {
         if (remote_locked) {
             asl_access_log(client_ip, "", "none", "REMOTE_LOCKED", path);
@@ -1426,7 +1426,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                         char tok[65] = "", cookie_hdr[256] = "", resp[256];
                         if (nxt.enabled && asl_auth_session_create(nxt.username, "admin", 7L * 86400L, tok) == 0) {
                             snprintf(cookie_hdr, sizeof(cookie_hdr),
-                                     "Set-Cookie: asl_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
+                                     "Set-Cookie: librenode_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
                                      tok, is_https ? "; Secure" : "", 7L * 86400L);
                         }
                         asl_access_log(client_ip, nxt.username, "admin", "AUTH_CONFIG",
@@ -1561,7 +1561,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                 char hdr[256];
                 int hl = snprintf(hdr, sizeof(hdr),
                                   "HTTP/1.1 200 OK\r\nContent-Type: application/x-pem-file\r\n"
-                                  "Content-Disposition: attachment; filename=\"sdr-allstar.crt\"\r\n"
+                                  "Content-Disposition: attachment; filename=\"librenode.crt\"\r\n"
                                   "Content-Length: %zu\r\nConnection: close\r\n\r\n",
                                   got);
                 if (hl > 0) write_all_fd(cfd, hdr, (size_t)hl);
@@ -1943,8 +1943,8 @@ int main(int argc, char** argv) {
     }
     if (!g_html_path[0]) {
         const char* cands[] = {
-            "/usr/share/sdr-allstar/index.html",
-            "/boot/allstar/index.html",
+            "/usr/share/librenode/index.html",
+            "/boot/librenode/index.html",
             "web/index.html",
             NULL
         };
@@ -1971,7 +1971,7 @@ int main(int argc, char** argv) {
     allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
     allstar_net_init(&g_asl.net, &g_asl.cfg);
     snprintf(g_asl.status_msg, sizeof(g_asl.status_msg),
-             "SDR-AllStar Hotspot Ready (%s · %.4f MHz)",
+             "LibreNode Ready (%s · %.4f MHz)",
              g_asl.fpga.sim_mode ? "Sim" : "FPGA HW", g_asl.cfg.rx_freq_mhz);
 
     pthread_t dsp_tid;
@@ -1989,7 +1989,7 @@ int main(int argc, char** argv) {
     }
     addr.sin_port = htons((uint16_t)http_port);
     if (bind(sfd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(sfd, 16) != 0) {
-        fprintf(stderr, "allstar_daemon: failed to bind %s:%d (%s)\n", bind_ip, http_port, strerror(errno));
+        fprintf(stderr, "librenode_daemon: failed to bind %s:%d (%s)\n", bind_ip, http_port, strerror(errno));
         g_stop = 1;
         pthread_join(dsp_tid, NULL);
         allstar_fpga_close(&g_asl.fpga);
@@ -2007,7 +2007,7 @@ int main(int argc, char** argv) {
             taddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             taddr.sin_port = htons((uint16_t)tls_local_port);
             if (bind(tfd, (struct sockaddr*)&taddr, sizeof(taddr)) != 0 || listen(tfd, 16) != 0) {
-                fprintf(stderr, "allstar_daemon: warning: failed to bind TLS backend 127.0.0.1:%d (%s)\n",
+                fprintf(stderr, "librenode_daemon: warning: failed to bind TLS backend 127.0.0.1:%d (%s)\n",
                         tls_local_port, strerror(errno));
                 close(tfd);
                 tfd = -1;
@@ -2015,7 +2015,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    fprintf(stderr, "allstar_daemon: listening on http://%s:%d/ (tls-backend=%d, %s, ui=%s)\n",
+    fprintf(stderr, "librenode_daemon: listening on http://%s:%d/ (tls-backend=%d, %s, ui=%s)\n",
             bind_ip, http_port, (tfd >= 0) ? tls_local_port : 0,
             g_asl.fpga.sim_mode ? "sim mode" : "FPGA 0x43C50000",
             g_html_path[0] ? g_html_path : "none");

@@ -1,8 +1,8 @@
-# SDR-AllStar
+# LibreNode
 
-**Standalone FPGA AllStarLink & EchoLink RF Hotspot for Zynq-7020 / AD936x SDRs**
+**Open-Source Standalone FPGA RF Hotspot for Zynq-7020 / AD936x SDRs** *(compatible with AllStarLink® & EchoLink® networks)*
 
-Turn a Zynq-7020 + AD9361/AD9363 SDR board (**LibreSDR**, **PlutoSky R2**, and compatible Zynq-7020 transceivers) into a self-contained, multi-band AllStarLink & EchoLink RF hotspot — **no Raspberry Pi, no Asterisk installation, and no USB soundcard required**.
+Turn a Zynq-7020 + AD9361/AD9363 SDR board (**LibreSDR**, **PlutoSky R2**, and compatible Zynq-7020 transceivers) into a self-contained, multi-band amateur radio RF hotspot — **no Raspberry Pi, no Asterisk installation, and no USB soundcard required**.
 
 Everything runs directly on the SDR board:
 - **FPGA Hardware DSP (`rtl/allstar_*.v`)**: Full NBFM modulator & demodulator (25 kHz Wide / 12.5 kHz Narrow), Low-IF (`±192 kHz = Fs/8`) DC/LO-leakage immunity, hardware Goertzel CTCSS (PL) & Golay(23,12) DCS encoder/decoder, 8-tone Goertzel hardware DTMF decoder with audio muting gate, courtesy roger beep, and FCC Part 97.119 Morse CW station ID.
@@ -12,9 +12,9 @@ Everything runs directly on the SDR board:
 
 ---
 
-## Why SDR-AllStar vs. Traditional Hotspots
+## Why LibreNode vs. Traditional Hotspots
 
-| Feature | SDR-AllStar (Zynq-7020 / AD936x) | Traditional Pi + SHARI / SA818 |
+| Feature | LibreNode (Zynq-7020 / AD936x) | Traditional Pi + SHARI / SA818 |
 |---|---|---|
 | **Hardware** | Single Zynq-7020 / AD936x SDR board | Raspberry Pi + RF module + USB audio |
 | **Frequency Coverage** | Multi-band: **2m, 1.25m, 70cm, 33cm** (simplex or split duplex) | Single-band VHF or UHF |
@@ -52,14 +52,14 @@ Both outbound and inbound IAX2 links negotiate the highest-quality shared codec 
 ## Quick Start (Bootable MicroSD Card Image)
 
 1. Download the release archive for your board from **Releases**:
-   - `sdr-allstar-libre-v1.0.0.zip` (LibreSDR Zynq-7020)
-   - `sdr-allstar-plutoskyr2-v1.0.0.zip` (PlutoSky R2 Zynq-7020)
-2. Format a microSD card as **FAT32** and copy **all files and folders inside `sdimg/`** directly to the root of the microSD card (`BOOT.bin`, `uImage`, `devicetree.dtb`, `uEnv.txt`, `system_top.bin`, `uramdisk.image.xz`, `allstar/`).
+   - `librenode-libre-v1.0.0.zip` (LibreSDR Zynq-7020)
+   - `librenode-plutoskyr2-v1.0.0.zip` (PlutoSky R2 Zynq-7020)
+2. Format a microSD card as **FAT32** and copy **all files and folders inside `sdimg/`** directly to the root of the microSD card (`BOOT.bin`, `uImage`, `devicetree.dtb`, `uEnv.txt`, `system_top.bin`, `uramdisk.image.xz`, `librenode/`).
 3. Insert the microSD card into your SDR board and power on.
-4. Open **`http://<board-ip>/`** (port 80, or `:8089` / `https://<board-ip>/`) from any desktop or smartphone browser.
-5. Configure your **AllStar Node #**, callsign, and password under **AllStar & EchoLink**, set your local simplex/duplex channel under **RF & Audio**, and connect!
+4. Open **`http://<board-ip>/`** or **`https://<board-ip>/`** from any desktop or smartphone browser.
+5. Configure your **AllStarLink Node #**, callsign, and password under **AllStar & EchoLink**, set your local simplex/duplex channel under **RF & Audio**, and connect!
 
-*(Settings and encrypted credentials persist automatically in `/boot/allstar/` on the microSD card.)*
+*(Settings, TLS certificates, audit logs, and encrypted credentials persist automatically in `/boot/librenode/` on the microSD card.)*
 
 ---
 
@@ -67,11 +67,11 @@ Both outbound and inbound IAX2 links negotiate the highest-quality shared codec 
 
 Open the **Security & Logs** page in the sidebar to configure device security:
 
-- **Automatic HTTPS / TLS (`:443` & `:8489`)**: On first boot, `S99allstar` generates a persistent RSA-2048 self-signed certificate (`/boot/allstar/server.crt` & `0600` `server.key`) using fast ARM NEON cipher suites (`ChaCha20-Poly1305` / `AES-128-GCM`). From the Web UI you can download the `.crt` to trust on your devices, regenerate the self-signed cert, upload a custom PEM certificate & private key (e.g. Let's Encrypt / local CA), and toggle **Force HTTPS Redirect**.
+- **Automatic HTTPS / TLS (`:443` & `:8489`)**: On first boot, `S99librenode` generates a persistent RSA-2048 self-signed certificate (`/boot/librenode/server.crt` & `0600` `server.key`) using fast ARM NEON cipher suites (`ChaCha20-Poly1305` / `AES-128-GCM`). From the Web UI you can download the `.crt` to trust on your devices, regenerate the self-signed cert, upload a custom PEM certificate & private key (e.g. Let's Encrypt / local CA), and toggle **Force HTTPS Redirect**.
 - **Login Screen & Strong Password Policy**: Enable authentication from the LAN with salted 10,000-iteration SHA-256 hashing, `HttpOnly` + `SameSite=Lax` + `Secure` session cookies, per-IP exponential-backoff rate limiting, and strict cross-origin CSRF enforcement.
 - **Remote / Tunnel Fresh-Install Lockout**: If exposed via a reverse proxy or tunnel (e.g. Cloudflare Tunnel) before a password is set, remote visitors are automatically locked out until an administrator enables password protection from the local LAN.
 - **Role-Based Access Control (RBAC)**: Optionally allow operators to request accounts (with amateur callsign validation) and approve them as `viewer` (read-only telemetry), `operator` (connect/disconnect, DTMF, parrot), or `admin` (RF config, credentials, HTTPS, user management, audit logs).
-- **Persistent Security Audit Log**: Records logins, failed attempts, lockouts, CSRF blocks, RF/config changes, node connects/disconnects, and user approvals in `/boot/allstar/access.log` (`0600`), viewable and filterable directly in the dashboard.
+- **Persistent Security Audit Log**: Records logins, failed attempts, lockouts, CSRF blocks, RF/config changes, node connects/disconnects, and user approvals in `/boot/librenode/access.log` (`0600`), viewable and filterable directly in the dashboard.
 
 ---
 
@@ -81,7 +81,7 @@ Open the **Security & Logs** page in the sidebar to configure device security:
 - **Band Cleanliness**: On Zynq/AD936x boards, **2m (144–148 MHz)** and **1.25m (222–225 MHz)** exhibit lower clock-multiplier phase noise than 70cm (`f_RF / 40 MHz` scaling). Use a clean low-noise 5 V power supply.
 - **RX vs. TX PL Tones**: Enable **RX PL** to gate local interference from keying your node; leave **TX PL** off unless your handheld requires tone squelch. An 8th-order `305 Hz` Butterworth HPF + surgical notch strips your handheld's PL tone before sending audio to AllStar.
 - **Inbound Node Links**: Toggle **Inbound: ON** and forward your configured IAX2 UDP port (default `4569`) on your router to allow remote AllStar nodes to connect in.
-- **AD9361 Self-Healing Watchdog**: `allstar_daemon` monitors `iio:device0` (`ad9361-phy`) every 2 seconds while idle and automatically restores AllStar's `1.536 MSPS` FIR and Low-IF LO if another IIO client retunes the radio.
+- **AD9361 Self-Healing Watchdog**: `librenode_daemon` monitors `iio:device0` (`ad9361-phy`) every 2 seconds while idle and automatically restores LibreNode's `1.536 MSPS` FIR and Low-IF LO if another IIO client retunes the radio.
 
 ---
 
@@ -100,7 +100,7 @@ make verify
 Runs:
 1. **Verilator FPGA RTL QA (`sim/tb_allstar_fm.cpp`)** — 9 full-DSP checks covering hard TX mute, NBFM loopback SINAD, CTCSS/DCS encode/decode, hardware DTMF decode, Morse CW ID, Wide/Narrow selectivity & desense, 1.536 MSPS CIC aliasing immunity, and ±192 kHz Low-IF DC/PL buzz rejection (`-67.2 dB`).
 2. **7-Codec & Crypto QA (`sim/test_allstar_codecs.c`)** — FIPS 180-4 SHA-256 NIST vector, codec priority ordering, and round-trip SNR verification for all 7 codecs.
-3. **Standalone HTTP, UI & Security Smoke Test** — launches `sim/allstar_daemon -s` with both HTTP and loopback TLS backend sockets, serving `web/index.html` and verifying RF APIs, HTTPS detection (`Secure` cookies), remote fresh-install lockout (`403`), cross-origin CSRF rejection (`403`), password protection (`401` → login → `200`), HTTPS admin API, and audit log event recording.
+3. **Standalone HTTP, UI & Security Smoke Test** — launches `sim/librenode_daemon -s` with both HTTP and loopback TLS backend sockets, serving `web/index.html` and verifying RF APIs, HTTPS detection (`Secure` cookies), remote fresh-install lockout (`403`), cross-origin CSRF rejection (`403`), password protection (`401` → login → `200`), HTTPS admin API, and audit log event recording.
 
 ### Cross-Compile ARM Binary & Package Releases
 ```bash
@@ -131,7 +131,8 @@ scripts/     Bitstream builder, on-device installer, SysV init script, release p
 
 ---
 
-## Credits & License
+## Credits, Trademarks & License
 
 - Full upstream attributions, vendored third-party copyrights (`libgsm 1.0.22`, `React 18.3.1`, ADI HDL, Maia SDR, Tezuka Firmware), and GPLv3 corresponding source details are documented in [`CREDITS.md`](CREDITS.md).
 - Released under the **GNU General Public License v3.0** ([`LICENSE`](LICENSE)).
+- *Trademark Notice*: **AllStarLink®** is a registered trademark of AllStarLink, Inc. **EchoLink®** is a registered trademark of Synergenics, LLC. **LibreNode** is an independent open-source project and is not affiliated with, sponsored by, or endorsed by AllStarLink, Inc., Synergenics, LLC, or Analog Devices, Inc.

@@ -1,5 +1,5 @@
 // ============================================================================
-// allstar.jsx — SDR-AllStar FPGA Hotspot Portal (Zynq-7020 / AD936x)
+// allstar.jsx — LibreNode FPGA RF Hotspot Portal (Zynq-7020 / AD936x)
 // ============================================================================
 const { useState: useAslS, useEffect: useAslE, useRef: useAslR } = React;
 

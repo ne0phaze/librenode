@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Build turnkey drop-onto-FAT32-SD-card SDR-AllStar release archives:
-  sdr-allstar-<board>-<version>.zip
+Build turnkey drop-onto-FAT32-SD-card LibreNode release archives:
+  librenode-<board>-<version>.zip
     ├── sdimg/            (Copy everything here to root of a FAT32 microSD card!)
     │   ├── BOOT.bin
     │   ├── uImage
     │   ├── devicetree.dtb
     │   ├── uEnv.txt
-    │   ├── system_top.bin        (AllStar Full-DSP Low-IF FPGA bitstream)
-    │   ├── uramdisk.image.xz     (Patched Linux rootfs with /usr/bin/allstar_daemon + Web UI + S99allstar)
-    │   └── allstar/fpga_util.json
+    │   ├── system_top.bin        (LibreNode Full-DSP Low-IF FPGA bitstream)
+    │   ├── uramdisk.image.xz     (Patched Linux rootfs with /usr/bin/librenode_daemon + Web UI + S99librenode)
+    │   └── librenode/fpga_util.json
     ├── flash/            (JTAG / DFU bootloader recovery + README.txt)
     ├── bom/              (Buildroot SBOM & open-source package licenses)
     ├── LICENSE
@@ -22,15 +22,15 @@ How it works (lossless, zero root required):
   2. Losslessly parses `newc` CPIO entries (preserving every original uid/gid,
      mode, symlink, setuid bit, and /dev/* device node bit-for-bit).
   3. Injects:
-       - /usr/bin/allstar_daemon
-       - /usr/share/sdr-allstar/index.html (and /root/index.html)
-       - /etc/init.d/S99allstar (mutes TX on boot, starts standalone AllStar Web UI on :80 + optional :443 TLS)
+       - /usr/bin/librenode_daemon
+       - /usr/share/librenode/index.html (and /root/index.html)
+       - /etc/init.d/S99librenode (mutes TX on boot, auto-generates TLS cert, starts LibreNode Web UI on HTTP :80/:8089 + HTTPS :443/:8489)
      And disables unused background services (S60maia-httpd, S61classifier,
      S96plutostream, S97datv, S50mosquitto) so nothing clashes with port 80 or AD9361.
   4. Recompresses with `xz --check=crc32` and writes a valid 64-byte U-Boot legacy
      uImage RAMDisk header (0x27051956 + exact header/data CRC32).
-  5. Replaces `sdimg/system_top.bin` with our board-specific AllStar FPGA bitstream
-     and writes `sdimg/allstar/fpga_util.json`.
+  5. Replaces `sdimg/system_top.bin` with our board-specific LibreNode FPGA bitstream
+     and writes `sdimg/librenode/fpga_util.json`.
 
 Usage:
   python3 scripts/build_sd_release.py --board libre --version v1.0.0 <upstream_sd_dir_or_zip> [output.zip]
@@ -52,18 +52,18 @@ import zlib
 UIMAGE_MAGIC = 0x27051956
 
 NOOP_STUB = """#!/bin/sh
-# Disabled in SDR-AllStar standalone firmware (dedicated AD936x AllStar Hotspot)
+# Disabled in LibreNode standalone firmware (dedicated AD936x FPGA RF Hotspot)
 exit 0
 """
 
-S99ALLSTAR_BOOT_SCRIPT = """#!/bin/sh
-# SDR-AllStar Standalone FPGA AllStarLink & EchoLink Hotspot Init Script
+S99LIBRENODE_BOOT_SCRIPT = """#!/bin/sh
+# LibreNode Standalone Open-Source FPGA RF Hotspot Init Script
 # Boots automatically out-of-the-box on a FAT32 microSD card (HTTP :80/:8089 + HTTPS :443/:8489)
 
-CFG_DIR=/boot/allstar
+CFG_DIR=/boot/librenode
 CRT="$CFG_DIR/server.crt"
 KEY="$CFG_DIR/server.key"
-TLS_PIDS=/tmp/allstar_tls.pids
+TLS_PIDS=/tmp/librenode_tls.pids
 
 ensure_cert() {
   mkdir -p "$CFG_DIR" 2>/dev/null || true
@@ -71,14 +71,14 @@ ensure_cert() {
     if command -v openssl >/dev/null 2>&1; then
       openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$KEY" -out "$CRT" -days 3650 \
-        -subj "/CN=sdr-allstar.local/O=SDR-AllStar" >/dev/null 2>&1 || true
+        -subj "/CN=librenode.local/O=LibreNode" >/dev/null 2>&1 || true
       chmod 600 "$KEY" 2>/dev/null || true
     fi
   fi
 }
 
 write_openssl_cnf() {
-  cat > /tmp/allstar_openssl.cnf << 'EOF'
+  cat > /tmp/librenode_openssl.cnf << 'EOF'
 openssl_conf = default_conf
 [default_conf]
 ssl_conf = ssl_sect
@@ -105,11 +105,11 @@ start_tls() {
   ensure_cert
   if command -v socat >/dev/null 2>&1 && [ -s "$CRT" ] && [ -s "$KEY" ]; then
     write_openssl_cnf
-    OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+    OPENSSL_CONF=/tmp/librenode_openssl.cnf socat \
       OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
       TCP:127.0.0.1:8091,nodelay >/dev/null 2>&1 </dev/null &
     echo "$!" >> "$TLS_PIDS"
-    OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+    OPENSSL_CONF=/tmp/librenode_openssl.cnf socat \
       OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
       TCP:127.0.0.1:8091,nodelay >/dev/null 2>&1 </dev/null &
     echo "$!" >> "$TLS_PIDS"
@@ -126,18 +126,18 @@ start() {
   fi
   (
     sleep 2
-    killall -q maia-httpd classifier pluto_stream mosquitto allstar_daemon socat 2>/dev/null || true
+    killall -q maia-httpd classifier pluto_stream mosquitto librenode_daemon socat 2>/dev/null || true
     rm -f "$TLS_PIDS"
     sleep 1
 
-    # Allow optional persistent SD-card overrides under /boot/allstar/
-    if [ -f "$CFG_DIR/allstar_daemon" ]; then
-      cp -f "$CFG_DIR/allstar_daemon" /usr/bin/allstar_daemon
-      chmod 755 /usr/bin/allstar_daemon
+    # Allow optional persistent SD-card overrides under /boot/librenode/
+    if [ -f "$CFG_DIR/librenode_daemon" ]; then
+      cp -f "$CFG_DIR/librenode_daemon" /usr/bin/librenode_daemon
+      chmod 755 /usr/bin/librenode_daemon
     fi
     if [ -f "$CFG_DIR/index.html" ]; then
-      mkdir -p /usr/share/sdr-allstar
-      cp -f "$CFG_DIR/index.html" /usr/share/sdr-allstar/index.html
+      mkdir -p /usr/share/librenode
+      cp -f "$CFG_DIR/index.html" /usr/share/librenode/index.html
       cp -f "$CFG_DIR/index.html" /root/index.html
     fi
 
@@ -155,15 +155,15 @@ start() {
       socat TCP-LISTEN:8089,reuseaddr,fork,nodelay TCP:127.0.0.1:80,nodelay >/dev/null 2>&1 </dev/null &
     fi
 
-    if [ -x /usr/bin/allstar_daemon ]; then
-      exec nice -n -10 /usr/bin/allstar_daemon -f 0x43C50000 -b 0.0.0.0 -w 80 -T 8091 -H /usr/share/sdr-allstar/index.html >/tmp/allstar_daemon.log 2>&1
+    if [ -x /usr/bin/librenode_daemon ]; then
+      exec nice -n -10 /usr/bin/librenode_daemon -f 0x43C50000 -b 0.0.0.0 -w 80 -T 8091 -H /usr/share/librenode/index.html >/tmp/librenode_daemon.log 2>&1
     fi
   ) </dev/null >/dev/null 2>&1 &
 }
 
 stop() {
   stop_tls
-  killall -q allstar_daemon socat 2>/dev/null || true
+  killall -q librenode_daemon socat 2>/dev/null || true
   SYS=/sys/bus/iio/devices/iio:device0
   if [ -d "$SYS" ]; then
     echo -89 > "$SYS/out_voltage0_hardwaregain" 2>/dev/null || true
@@ -182,15 +182,15 @@ esac
 exit 0
 """
 
-FLASH_README = """SDR-AllStar MicroSD Boot & Recovery Notes
-=========================================
+FLASH_README = """LibreNode MicroSD Boot & Recovery Notes
+=======================================
 
 To install on a fresh microSD card (LibreSDR / PlutoSky R2):
   1. Format a microSD card as FAT32.
   2. Copy ALL files and folders inside `sdimg/` directly to the root of the microSD card.
   3. Insert the microSD card into the SDR board and power on.
-  4. Open http://<sdr-ip>/ in any desktop or smartphone browser!
-     (Settings & encrypted credentials persist automatically under /boot/allstar/.)
+  4. Open http://<sdr-ip>/ or https://<sdr-ip>/ in any desktop or smartphone browser!
+     (Settings, TLS certs & encrypted credentials persist automatically under /boot/librenode/.)
 
 The `jtag/` and `boot.*` files in `flash/` are preserved for JTAG/DFU bootloader
 recovery if your board's QSPI bootloader ever needs to be restored.
@@ -313,7 +313,7 @@ def patch_uramdisk(src_uramdisk: str, dst_uramdisk: str, overlay_files: list) ->
     if rem:
         new_cpio += b"\x00" * (512 - rem)
 
-    print(f"      Injected {added} SDR-AllStar entries; new CPIO size: {len(new_cpio)/1024/1024:.2f} MiB")
+    print(f"      Injected {added} LibreNode entries; new CPIO size: {len(new_cpio)/1024/1024:.2f} MiB")
     print("[3/4] Compressing new rootfs with xz --check=crc32 ...")
     p2 = subprocess.run(["xz", "-T0", "--check=crc32", "-6", "-c"], input=new_cpio, capture_output=True, check=True)
     new_xz = p2.stdout
@@ -330,23 +330,23 @@ def build_overlay(root_dir: str) -> list:
         with open(p, "rb") as f:
             return f.read()
 
-    daemon_bytes = rd(os.path.join(root_dir, "sw", "allstar_daemon_arm"))
+    daemon_bytes = rd(os.path.join(root_dir, "sw", "librenode_daemon_arm"))
     html_bytes   = rd(os.path.join(root_dir, "web", "index.html"))
     stub_bytes   = NOOP_STUB.encode("utf-8")
-    init_bytes   = S99ALLSTAR_BOOT_SCRIPT.encode("utf-8")
+    init_bytes   = S99LIBRENODE_BOOT_SCRIPT.encode("utf-8")
 
     return [
-        ("usr/bin/allstar_daemon",          0o100755, daemon_bytes),
+        ("usr/bin/librenode_daemon",        0o100755, daemon_bytes),
         ("usr/share",                       0o040755, b""),
-        ("usr/share/sdr-allstar",           0o040755, b""),
-        ("usr/share/sdr-allstar/index.html", 0o100644, html_bytes),
+        ("usr/share/librenode",             0o040755, b""),
+        ("usr/share/librenode/index.html",  0o100644, html_bytes),
         ("root/index.html",                 0o100644, html_bytes),
         ("etc/init.d/S50mosquitto",         0o100755, stub_bytes),
         ("etc/init.d/S60maia-httpd",        0o100755, stub_bytes),
         ("etc/init.d/S61classifier",        0o100755, stub_bytes),
         ("etc/init.d/S96plutostream",       0o100755, stub_bytes),
         ("etc/init.d/S97datv",              0o100755, stub_bytes),
-        ("etc/init.d/S99allstar",           0o100755, init_bytes),
+        ("etc/init.d/S99librenode",         0o100755, init_bytes),
     ]
 
 
@@ -368,13 +368,13 @@ def build_sd_zip(root_dir: str, board: str, version: str, upstream_path: str, ou
     fpga_util_path = os.path.join(root_dir, "firmware", f"fpga_util_{board}.json")
     for req in (
         bitstream_path,
-        os.path.join(root_dir, "sw", "allstar_daemon_arm"),
+        os.path.join(root_dir, "sw", "librenode_daemon_arm"),
         os.path.join(root_dir, "web", "index.html"),
     ):
         if not os.path.exists(req):
             raise SystemExit(f"Missing required build artifact: {req}")
 
-    stage = tempfile.mkdtemp(prefix=f"sdr_allstar_{board}_")
+    stage = tempfile.mkdtemp(prefix=f"librenode_{board}_")
     try:
         upstream_dir = resolve_upstream_root(upstream_path, stage)
         src_uramdisk = os.path.join(upstream_dir, "sdimg", "uramdisk.image.xz")
@@ -399,13 +399,13 @@ def build_sd_zip(root_dir: str, board: str, version: str, upstream_path: str, ou
             os.remove(legacy_top)
         shutil.copy2(bitstream_path, os.path.join(sdimg_dst, "system_top.bin"))
 
-        # Create clean /boot/allstar/ metadata folder on the SD card
-        sd_asl = os.path.join(sdimg_dst, "allstar")
-        os.makedirs(sd_asl, exist_ok=True)
+        # Create clean /boot/librenode/ metadata folder on the SD card
+        sd_ln = os.path.join(sdimg_dst, "librenode")
+        os.makedirs(sd_ln, exist_ok=True)
         if os.path.exists(fpga_util_path):
-            shutil.copy2(fpga_util_path, os.path.join(sd_asl, "fpga_util.json"))
+            shutil.copy2(fpga_util_path, os.path.join(sd_ln, "fpga_util.json"))
 
-        # Patch uramdisk.image.xz losslessly with SDR-AllStar standalone daemon, Web UI & S99allstar
+        # Patch uramdisk.image.xz losslessly with LibreNode standalone daemon, Web UI & S99librenode
         patch_uramdisk(src_uramdisk, os.path.join(sdimg_dst, "uramdisk.image.xz"), build_overlay(root_dir))
 
         # Copy JTAG/DFU bootloader recovery files (omit mismatched upstream pluto.frm/pluto.dfu)
@@ -448,7 +448,7 @@ def main() -> int:
         patch_uramdisk(os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), build_overlay(root_dir))
         return 0
 
-    ap = argparse.ArgumentParser(description="Build bootable FAT32 SD card release zip for SDR-AllStar")
+    ap = argparse.ArgumentParser(description="Build bootable FAT32 SD card release zip for LibreNode")
     ap.add_argument("--board", choices=["libre", "plutoskyr2"], default="libre")
     ap.add_argument("--version", default="v1.0.0")
     ap.add_argument("upstream", help="Path to upstream Zynq-7020 Linux base zip or extracted dir containing sdimg/")
@@ -456,7 +456,7 @@ def main() -> int:
     args = ap.parse_args()
 
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out_zip = args.output or os.path.join(root_dir, "dist", f"sdr-allstar-{args.board}-{args.version}.zip")
+    out_zip = args.output or os.path.join(root_dir, "dist", f"librenode-{args.board}-{args.version}.zip")
     build_sd_zip(root_dir, args.board, args.version, args.upstream, out_zip)
     return 0
 

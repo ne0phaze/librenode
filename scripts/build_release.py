@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Package standalone SDR-AllStar release archives for each supported Zynq-7020 board.
+Package standalone LibreNode release archives for each supported Zynq-7020 board.
 
 Usage:
   python3 scripts/build_release.py --out dist --version v1.0.0
@@ -26,9 +26,9 @@ def sha256_file(path):
 
 def build_board(board, bitstream_rel, out_dir, version):
     bs_path = os.path.join(ROOT, bitstream_rel)
-    daemon_path = os.path.join(ROOT, "sw", "allstar_daemon_arm")
+    daemon_path = os.path.join(ROOT, "sw", "librenode_daemon_arm")
     html_path = os.path.join(ROOT, "web", "index.html")
-    init_path = os.path.join(ROOT, "scripts", "S99allstar")
+    init_path = os.path.join(ROOT, "scripts", "S99librenode")
     inst_path = os.path.join(ROOT, "scripts", "install.sh")
     lic_path  = os.path.join(ROOT, "LICENSE")
     cred_path = os.path.join(ROOT, "CREDITS.md")
@@ -38,13 +38,13 @@ def build_board(board, bitstream_rel, out_dir, version):
             raise SystemExit(f"Missing required release asset: {p}")
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_name = f"sdr-allstar-{board}-{version}.zip"
+    zip_name = f"librenode-{board}-{version}.zip"
     zip_path = os.path.join(out_dir, zip_name)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(bs_path,     "system_top.bin")
-        z.write(daemon_path, "allstar_daemon")
+        z.write(daemon_path, "librenode_daemon")
         z.write(html_path,   "index.html")
-        z.write(init_path,   "S99allstar")
+        z.write(init_path,   "S99librenode")
         z.write(inst_path,   "install.sh")
         z.write(lic_path,    "LICENSE")
         z.write(cred_path,   "CREDITS.md")

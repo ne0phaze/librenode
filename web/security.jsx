@@ -4,12 +4,12 @@
 const { useState: useSecS, useEffect: useSecE } = React;
 
 function getAslAuthToken() {
-  try { return localStorage.getItem("asl_auth_token") || ""; } catch (e) { return ""; }
+  try { return localStorage.getItem("librenode_auth_token") || ""; } catch (e) { return ""; }
 }
 function setAslAuthToken(tok) {
   try {
-    if (tok) localStorage.setItem("asl_auth_token", tok);
-    else localStorage.removeItem("asl_auth_token");
+    if (tok) localStorage.setItem("librenode_auth_token", tok);
+    else localStorage.removeItem("librenode_auth_token");
   } catch (e) {}
 }
 function secHeaders(json = true) {
@@ -26,7 +26,7 @@ function RemoteLockedScreen() {
         <div style={{ marginBottom: 10 }}><Pill tone="bad" dot>Remote Access Locked</Pill></div>
         <h2 style={{ margin: "0 0 8px", fontSize: "1.05rem" }}>Password Setup Required on LAN</h2>
         <p className="dim" style={{ margin: "0 0 12px", fontSize: "0.86rem", lineHeight: 1.5 }}>
-          Password protection is not yet enabled on this SDR-AllStar node. Remote access (WAN, reverse proxy, or tunnel) is automatically blocked on fresh installs.
+          Password protection is not yet enabled on this LibreNode device. Remote access (WAN, reverse proxy, or tunnel) is automatically blocked on fresh installs.
         </p>
         <p className="dim" style={{ margin: "0 0 16px", fontSize: "0.84rem", lineHeight: 1.5 }}>
           Connect from your <b>local network (LAN)</b>, open <b>Security &amp; Logs</b>, enable password protection, and then reload this page.
@@ -69,7 +69,7 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         onLoggedIn();
       }
     } catch (ex) {
-      setErr("Could not reach SDR-AllStar authentication service.");
+      setErr("Could not reach LibreNode authentication service.");
     } finally {
       setBusy(false);
     }
@@ -112,7 +112,7 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
           <div className="brand-mark"><Icon name="headphone" size={20} /></div>
           <div>
-            <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>SDR-AllStar</div>
+            <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>LibreNode</div>
             <div className="mono dim" style={{ fontSize: "0.78rem" }}>Sign in to continue</div>
           </div>
         </div>
@@ -472,7 +472,7 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
         {/* Security & Operator Audit Log */}
         <Card
           title="Security &amp; Operator Audit Log"
-          sub="Persistent ring-capped log (/boot/allstar/access.log, mode 0600) — logins, rate limits, RF/link/DTMF &amp; TLS events"
+          sub="Persistent ring-capped log (/boot/librenode/access.log, mode 0600) — logins, rate limits, RF/link/DTMF &amp; TLS events"
           className="span-12"
           right={
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

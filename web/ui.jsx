@@ -1,5 +1,5 @@
 // ============================================================================
-// ui.jsx — Minimal Shared UI Primitives for SDR-AllStar
+// ui.jsx — Minimal Shared UI Primitives for LibreNode
 // ============================================================================
 function Card({ title, sub, right, children, className = "", style }) {
   return (

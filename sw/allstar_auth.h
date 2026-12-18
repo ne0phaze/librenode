@@ -16,12 +16,12 @@
 
 // ============================================================================
 // Hardened Multi-User Authentication, RBAC & Access-Review Engine
-// Standalone SDR-AllStar multi-user auth, RBAC, rate limiting & audit log
+// Standalone LibreNode multi-user auth, RBAC, rate limiting & audit log
 //
 // Files:
-//   /boot/allstar/auth.json        (mode 0600) — global enabled & allow_register flags
-//   /boot/allstar/users.json       (mode 0600) — NDJSON user table (active/pending/disabled + roles)
-//   /tmp/allstar_sessions.txt      (mode 0600) — active 256-bit ramfs session tokens
+//   /boot/librenode/auth.json      (mode 0600) — global enabled & allow_register flags
+//   /boot/librenode/users.json     (mode 0600) — NDJSON user table (active/pending/disabled + roles)
+//   /tmp/librenode_sessions.txt    (mode 0600) — active 256-bit ramfs session tokens
 //
 // Security hardening:
 //   - 10,000-iteration salted SHA-256 password hashing (constant-time verify)
@@ -48,15 +48,16 @@
 #define ASL_AUTH_FN static __attribute__((unused))
 
 static inline const char* asl_auth_base_dir(void) {
-    const char* env = getenv("ALLSTAR_CFG_DIR");
+    const char* env = getenv("LIBRENODE_CFG_DIR");
+    if (!env || !env[0]) env = getenv("ALLSTAR_CFG_DIR");
     if (env && env[0]) return env;
     if (access("/boot", W_OK) == 0) {
-        (void)mkdir("/boot/allstar", 0700);
-        return "/boot/allstar";
+        (void)mkdir("/boot/librenode", 0700);
+        return "/boot/librenode";
     }
-    if (access("/etc/sdr-allstar", W_OK) == 0) return "/etc/sdr-allstar";
-    (void)mkdir("/tmp/sdr_allstar", 0700);
-    return "/tmp/sdr_allstar";
+    if (access("/etc/librenode", W_OK) == 0) return "/etc/librenode";
+    (void)mkdir("/tmp/librenode", 0700);
+    return "/tmp/librenode";
 }
 
 static inline const char* asl_auth_file_path(void) {
@@ -79,12 +80,13 @@ static inline const char* asl_sess_file_path(void) {
     static char buf[280];
     const char* p = getenv("ALLSTAR_SESS_FILE");
     if (p && p[0]) return p;
-    const char* env = getenv("ALLSTAR_CFG_DIR");
+    const char* env = getenv("LIBRENODE_CFG_DIR");
+    if (!env || !env[0]) env = getenv("ALLSTAR_CFG_DIR");
     if (env && env[0]) {
         snprintf(buf, sizeof(buf), "%s/sessions.txt", env);
         return buf;
     }
-    return "/tmp/allstar_sessions.txt";
+    return "/tmp/librenode_sessions.txt";
 }
 
 static inline const char* asl_access_log_file_path(void) {
@@ -124,7 +126,7 @@ ASL_AUTH_FN int asl_boot_sd_mounted(void) {
 ASL_AUTH_FN int asl_atomic_write_file(const char* path, mode_t mode, const char* data, size_t len) {
     if (!path || !data) return -1;
     if (strncmp(path, "/boot/", 6) == 0 && !asl_boot_sd_mounted()) {
-        // Only enforce mount check when actually writing to /boot/ (not $ALLSTAR_CFG_DIR)
+        // Only enforce mount check when actually writing to /boot/ (not $LIBRENODE_CFG_DIR)
         return -1;
     }
     static unsigned tmp_seq = 0;
@@ -844,15 +846,15 @@ static int asl_auth_extract_token(const char* req, const char* raw_path, char ou
             out_tok[0] = '\0';
         }
     }
-    // 2. Cookie: ... asl_auth=<64-hex> (scans ALL Cookie headers for HTTP/2 reverse proxies)
+    // 2. Cookie: ... librenode_auth=<64-hex> (scans ALL Cookie headers for HTTP/2 reverse proxies)
     const char* scan = req;
     while (scan && (!hdr_end || scan < hdr_end)) {
         const char* ck = strcasestr(scan, "\r\nCookie:");
         if (!ck || (hdr_end && ck >= hdr_end)) break;
         const char* line_end = strstr(ck + 2, "\r\n");
-        const char* p = strstr(ck, "asl_auth=");
+        const char* p = strstr(ck, "librenode_auth=");
         if (p && (!line_end || p < line_end)) {
-            p += 9;
+            p += 15;
             size_t i = 0;
             while (i < 64 && p[i] && p[i] != ';' && p[i] != '\r' && p[i] != '\n' && p[i] != ' ') {
                 out_tok[i] = p[i]; i++;
@@ -1161,7 +1163,6 @@ ASL_AUTH_FN void asl_rl_clear(AslRateTable* rt, const char* ip) {
     }
 }
 
-// ---- Net-Time RX Frequency Lock (/boot/allstar/net_lock.json) -----------------
 // ---- HTTPS / TLS Configuration & Certificate Helpers -----------------------
 typedef struct {
     int force_https; // 1 = redirect plain HTTP requests to HTTPS
@@ -1201,13 +1202,13 @@ ASL_AUTH_FN int asl_https_cert_present(void) {
 
 ASL_AUTH_FN void asl_https_reload_tls(void) {
     // Restart socat TLS wrappers cleanly if running on embedded Linux
-    if (access("/etc/init.d/S99allstar", X_OK) == 0) {
-        if (system("/etc/init.d/S99allstar reload-tls >/dev/null 2>&1 &") < 0) {}
+    if (access("/etc/init.d/S99librenode", X_OK) == 0) {
+        if (system("/etc/init.d/S99librenode reload-tls >/dev/null 2>&1 &") < 0) {}
     }
 }
 
 ASL_AUTH_FN int asl_https_regen_selfsigned(const char* cn) {
-    char safe_cn[64] = "sdr-allstar.local";
+    char safe_cn[64] = "librenode.local";
     if (cn && cn[0]) {
         size_t o = 0;
         for (size_t i = 0; cn[i] && o + 1 < sizeof(safe_cn); ++i) {
@@ -1219,7 +1220,7 @@ ASL_AUTH_FN int asl_https_regen_selfsigned(const char* cn) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd),
              "openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes "
-             "-keyout '%.279s' -out '%.279s' -subj '/CN=%.63s/O=SDR-AllStar' >/dev/null 2>&1",
+             "-keyout '%.279s' -out '%.279s' -subj '/CN=%.63s/O=LibreNode' >/dev/null 2>&1",
              asl_https_key_path(), asl_https_cert_path(), safe_cn);
     int rc = system(cmd);
     if (rc == 0) {
@@ -1231,7 +1232,7 @@ ASL_AUTH_FN int asl_https_regen_selfsigned(const char* cn) {
     return -1;
 }
 
-// ---- Ring-Capped Access Log (/boot/allstar/access.log, mode 0600) -------------
+// ---- Ring-Capped Access Log (/boot/librenode/access.log, mode 0600) -----------
 #define ALLSTAR_ACCESS_LOG_MAX 200
 
 ASL_AUTH_FN void asl_access_log(const char* ip, const char* user, const char* role,

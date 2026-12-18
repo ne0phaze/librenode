@@ -1,5 +1,5 @@
 // ============================================================================
-// app.jsx — SDR-AllStar Standalone Application Shell (with Auth, HTTPS & Logs)
+// app.jsx — LibreNode Standalone Application Shell (with Auth, HTTPS & Logs)
 // ============================================================================
 const { useState: useA, useEffect: useAE } = React;
 
@@ -35,7 +35,7 @@ function QuickGuidePage() {
   return (
     <div className="page">
       <div className="grid">
-        <Card title="SDR-AllStar Quick Guide" sub="Standalone FPGA AllStarLink & EchoLink RF Hotspot for Zynq-7020 / AD936x SDRs" className="span-12">
+        <Card title="LibreNode Quick Guide" sub="Open-Source Standalone FPGA RF Hotspot for Zynq-7020 / AD936x SDRs (AllStarLink &amp; EchoLink compatible)" className="span-12">
           <div style={{ display: "grid", gap: 16, fontSize: "0.88rem", lineHeight: 1.6 }}>
             <div>
               <h3 style={{ margin: "0 0 6px", fontSize: "0.98rem" }}>Supported Hardware</h3>
@@ -102,9 +102,9 @@ function Sidebar({ route, setRoute, collapsed, mobileOpen, onCloseMobile, auth, 
       {mobileOpen && <div className="sb-backdrop" onClick={onCloseMobile} />}
       <aside className={`sidebar ${collapsed ? "collapsed" : ""} ${mobileOpen ? "mobile-open" : ""}`}>
         <div className="brand-row">
-          <a className="brand" href="https://github.com/ne0phaze/sdr-allstar" target="_blank" rel="noopener noreferrer">
+          <a className="brand" href="https://github.com/ne0phaze/librenode" target="_blank" rel="noopener noreferrer">
             <div className="brand-mark"><Icon name="headphone" size={20} /></div>
-            {(!collapsed || mobileOpen) && <div className="brand-text">SDR-AllStar<span>FPGA RF Hotspot</span></div>}
+            {(!collapsed || mobileOpen) && <div className="brand-text">LibreNode<span>FPGA RF Hotspot</span></div>}
           </a>
           {mobileOpen && (
             <button type="button" className="icon-btn sb-mobile-close" onClick={onCloseMobile} aria-label="Close navigation">
@@ -163,19 +163,19 @@ function Topbar({ onMenu, route, auth }) {
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu} aria-label="Toggle menu"><Icon name="menu" size={20} /></button>
       <div className="crumb">
-        <span className="dim crumb-root">SDR-AllStar</span>
+        <span className="dim crumb-root">LibreNode</span>
         <span className="sep crumb-root">/</span>
-        <b>{ROUTE_TITLES[route] || "AllStar Node"}</b>
+        <b>{ROUTE_TITLES[route] || "Node"}</b>
       </div>
       <div className="topbar-title">
-        SDR-AllStar
-        <span className="topbar-sub">Zynq-7020 / AD936x FPGA AllStar &amp; EchoLink Node</span>
+        LibreNode
+        <span className="topbar-sub">Zynq-7020 / AD936x Open-Source FPGA RF Hotspot</span>
       </div>
       <div className="top-actions">
         <span className="mqtt-chip up mode-chip" style={{ borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" }}>
           <i style={{ background: "#38bdf8" }} />
-          <span className="chip-full">{isHttps ? "ALLSTAR · HTTPS" : "ALLSTAR FPGA"}</span>
-          <span className="chip-short">{isHttps ? "HTTPS" : "ALLSTAR"}</span>
+          <span className="chip-full">{isHttps ? "LIBRENODE · HTTPS" : "LIBRENODE FPGA"}</span>
+          <span className="chip-short">{isHttps ? "HTTPS" : "FPGA"}</span>
         </span>
         {auth && auth.enabled && (
           <span className="mqtt-chip up mobile-hide"><i />{auth.username} · {auth.role}</span>

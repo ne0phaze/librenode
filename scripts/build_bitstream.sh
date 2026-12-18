@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# Build Zynq-7020 / AD936x SDR-AllStar FPGA bitstream (system_top.bin)
+# Build Zynq-7020 / AD936x LibreNode FPGA bitstream (system_top.bin)
 # Target toolchain: Vivado 2023.2 + ADI HDL / Zynq-7020 reference carrier
 #
 # Usage:
@@ -57,25 +57,25 @@ import re, sys
 path = sys.argv[1]
 txt = open(path, "r", encoding="utf-8").read()
 txt = re.sub(
-    r"\n?# ---- SDR-ALLSTAR hooks.*?# ---- END SDR-ALLSTAR hooks\n?",
+    r"\n?# ---- (?:SDR-ALLSTAR|LIBRENODE) hooks.*?# ---- END (?:SDR-ALLSTAR|LIBRENODE) hooks\n?",
     "\n", txt, flags=re.S,
 )
 hook = """
-# ---- SDR-ALLSTAR hooks (portable via SDR_ALLSTAR_REPO)
+# ---- LIBRENODE hooks (portable via LIBRENODE_REPO)
 if {$project_name eq "libre" || $project_name eq "plutoskyr2" || $project_name eq "plutoplus"} {
-    if {![info exists ::env(SDR_ALLSTAR_REPO)] || $::env(SDR_ALLSTAR_REPO) eq ""} {
-        error "SDR_ALLSTAR_REPO environment variable is not set"
+    if {![info exists ::env(LIBRENODE_REPO)] || $::env(LIBRENODE_REPO) eq ""} {
+        error "LIBRENODE_REPO environment variable is not set"
     }
-    set asl_repo $::env(SDR_ALLSTAR_REPO)
-    source "$asl_repo/vivado/integrate_allstar_fm.tcl"
-    add_allstar_fm_to_bd "$asl_repo/rtl"
+    set ln_repo $::env(LIBRENODE_REPO)
+    source "$ln_repo/vivado/integrate_allstar_fm.tcl"
+    add_allstar_fm_to_bd "$ln_repo/rtl"
 }
-# ---- END SDR-ALLSTAR hooks
+# ---- END LIBRENODE hooks
 """
 open(path, "w", encoding="utf-8", newline="\n").write(txt.rstrip() + "\n" + hook)
 PY
 
-export SDR_ALLSTAR_REPO="$REPO_TCL"
+export LIBRENODE_REPO="$REPO_TCL"
 
 # Purge cached OOC checkpoints for module_reference submodules
 IPCACHE_DIR="$HDL_DIR/maia-hdl/adi-hdl/ipcache"
