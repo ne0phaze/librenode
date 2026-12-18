@@ -77,7 +77,7 @@ function aslApiBase() {
 }
 
 function aslAuthHeaders(json = true) {
-  return json ? { "Content-Type": "application/json" } : {};
+  return (typeof secHeaders === "function") ? secHeaders(json) : (json ? { "Content-Type": "application/json" } : {});
 }
 
 function fmtDcs(code) {

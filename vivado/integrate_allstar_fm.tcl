@@ -43,7 +43,7 @@ proc add_allstar_fm_to_bd { rtl_dir } {
     ad_connect util_ad9361_divclk/clk_out allstar_fm_0/iq_clk
     ad_connect util_ad9361_divclk_reset/peripheral_aresetn allstar_fm_0/iq_rst_n
 
-    # 4. Splice RX1/RX2 inline (pass-through preserves Maia-SDR waterfall & iiod!)
+    # 4. Splice RX1/RX2 inline (pass-through preserves IIO / iiod streaming!)
     if {[llength [get_bd_cells -quiet dvbs2_symfront]] > 0} {
         ad_disconnect dvbs2_symfront/re_out     cs12_8mux_chan0/I0
         ad_disconnect dvbs2_symfront/im_out     cs12_8mux_chan0/Q0

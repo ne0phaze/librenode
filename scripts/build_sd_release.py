@@ -58,7 +58,63 @@ exit 0
 
 S99ALLSTAR_BOOT_SCRIPT = """#!/bin/sh
 # SDR-AllStar Standalone FPGA AllStarLink & EchoLink Hotspot Init Script
-# Boots automatically out-of-the-box on a FAT32 microSD card (Web UI on port 80)
+# Boots automatically out-of-the-box on a FAT32 microSD card (HTTP :80/:8089 + HTTPS :443/:8489)
+
+CFG_DIR=/boot/allstar
+CRT="$CFG_DIR/server.crt"
+KEY="$CFG_DIR/server.key"
+TLS_PIDS=/tmp/allstar_tls.pids
+
+ensure_cert() {
+  mkdir -p "$CFG_DIR" 2>/dev/null || true
+  if [ ! -s "$CRT" ] || [ ! -s "$KEY" ]; then
+    if command -v openssl >/dev/null 2>&1; then
+      openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$KEY" -out "$CRT" -days 3650 \
+        -subj "/CN=sdr-allstar.local/O=SDR-AllStar" >/dev/null 2>&1 || true
+      chmod 600 "$KEY" 2>/dev/null || true
+    fi
+  fi
+}
+
+write_openssl_cnf() {
+  cat > /tmp/allstar_openssl.cnf << 'EOF'
+openssl_conf = default_conf
+[default_conf]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+MinProtocol = TLSv1.2
+Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
+CipherString = ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256
+EOF
+}
+
+stop_tls() {
+  if [ -f "$TLS_PIDS" ]; then
+    while read -r p; do
+      [ -n "$p" ] && kill "$p" 2>/dev/null || true
+    done < "$TLS_PIDS"
+    rm -f "$TLS_PIDS"
+  fi
+}
+
+start_tls() {
+  stop_tls
+  ensure_cert
+  if command -v socat >/dev/null 2>&1 && [ -s "$CRT" ] && [ -s "$KEY" ]; then
+    write_openssl_cnf
+    OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+      OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
+      TCP:127.0.0.1:8091,nodelay >/dev/null 2>&1 </dev/null &
+    echo "$!" >> "$TLS_PIDS"
+    OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+      OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
+      TCP:127.0.0.1:8091,nodelay >/dev/null 2>&1 </dev/null &
+    echo "$!" >> "$TLS_PIDS"
+  fi
+}
 
 start() {
   # RF Safety: mute both TX ports immediately before any boot delay
@@ -71,17 +127,18 @@ start() {
   (
     sleep 2
     killall -q maia-httpd classifier pluto_stream mosquitto allstar_daemon socat 2>/dev/null || true
+    rm -f "$TLS_PIDS"
     sleep 1
 
     # Allow optional persistent SD-card overrides under /boot/allstar/
-    if [ -f /boot/allstar/allstar_daemon ]; then
-      cp -f /boot/allstar/allstar_daemon /usr/bin/allstar_daemon
+    if [ -f "$CFG_DIR/allstar_daemon" ]; then
+      cp -f "$CFG_DIR/allstar_daemon" /usr/bin/allstar_daemon
       chmod 755 /usr/bin/allstar_daemon
     fi
-    if [ -f /boot/allstar/index.html ]; then
+    if [ -f "$CFG_DIR/index.html" ]; then
       mkdir -p /usr/share/sdr-allstar
-      cp -f /boot/allstar/index.html /usr/share/sdr-allstar/index.html
-      cp -f /boot/allstar/index.html /root/index.html
+      cp -f "$CFG_DIR/index.html" /usr/share/sdr-allstar/index.html
+      cp -f "$CFG_DIR/index.html" /root/index.html
     fi
 
     SYS=/sys/bus/iio/devices/iio:device0
@@ -92,30 +149,20 @@ start() {
       echo fdd > "$SYS/ensm_mode" 2>/dev/null || true
     fi
 
-    # Optional HTTPS (:443 -> :80) via socat when device TLS certs are present
-    if command -v socat >/dev/null 2>&1; then
-      for pair in "/boot/allstar/server.crt:/boot/allstar/server.key" "/mnt/jffs2/maia-httpd.crt:/mnt/jffs2/maia-httpd.key"; do
-        CRT="${pair%%:*}"
-        KEY="${pair##*:}"
-        if [ -f "$CRT" ] && [ -f "$KEY" ]; then
-          socat OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 TCP:127.0.0.1:80,nodelay >/dev/null 2>&1 </dev/null &
-          break
-        fi
-      done
-    fi
-
-    # Optional compatibility port 8089 -> 80 redirect/proxy if socat available
+    # Start HTTPS (:443 & :8489 -> loopback TLS backend :8091) and plain compat :8089 -> :80
+    start_tls
     if command -v socat >/dev/null 2>&1; then
       socat TCP-LISTEN:8089,reuseaddr,fork,nodelay TCP:127.0.0.1:80,nodelay >/dev/null 2>&1 </dev/null &
     fi
 
     if [ -x /usr/bin/allstar_daemon ]; then
-      exec nice -n -10 /usr/bin/allstar_daemon -f 0x43C50000 -b 0.0.0.0 -w 80 -H /usr/share/sdr-allstar/index.html >/tmp/allstar_daemon.log 2>&1
+      exec nice -n -10 /usr/bin/allstar_daemon -f 0x43C50000 -b 0.0.0.0 -w 80 -T 8091 -H /usr/share/sdr-allstar/index.html >/tmp/allstar_daemon.log 2>&1
     fi
   ) </dev/null >/dev/null 2>&1 &
 }
 
 stop() {
+  stop_tls
   killall -q allstar_daemon socat 2>/dev/null || true
   SYS=/sys/bus/iio/devices/iio:device0
   if [ -d "$SYS" ]; then
@@ -126,10 +173,11 @@ stop() {
 }
 
 case "$1" in
-  start)   start ;;
-  stop)    stop ;;
-  restart) stop; sleep 1; start ;;
-  *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+  start)      start ;;
+  stop)       stop ;;
+  restart)    stop; sleep 1; start ;;
+  reload-tls) start_tls ;;
+  *)          echo "Usage: $0 {start|stop|restart|reload-tls}"; exit 1 ;;
 esac
 exit 0
 """

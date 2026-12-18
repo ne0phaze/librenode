@@ -13,7 +13,7 @@ GSM_SRCS := $(addprefix $(GSM_DIR)/src/, \
 GSM_CFLAGS := -O3 -I$(GSM_DIR)/inc -DSASR -DWAV49 -DNeedFunctionPrototypes=1
 GSM_HOST_OBJS := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_host/%.o,$(GSM_SRCS))
 GSM_ARM_OBJS  := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_arm/%.o,$(GSM_SRCS))
-ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_net.h
+ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_net.h
 
 .PHONY: all host arm web verify verify-rtl verify-codecs verify-http release clean
 
@@ -42,7 +42,7 @@ sim/test_allstar_codecs: sim/test_allstar_codecs.c sw/allstar_codecs.h sw/allsta
 
 web: web/index.html
 
-web/index.html: web/bundle.py web/icons.jsx web/ui.jsx web/allstar.jsx web/app.jsx web/styles.css
+web/index.html: web/bundle.py web/icons.jsx web/ui.jsx web/security.jsx web/allstar.jsx web/app.jsx web/styles.css
 	python3 web/bundle.py web/index.html
 
 verify-rtl:
@@ -57,15 +57,34 @@ verify-codecs: sim/test_allstar_codecs
 	./sim/test_allstar_codecs
 
 verify-http: sim/allstar_daemon web/index.html
-	@echo "=== Standalone Daemon & Web UI HTTP Smoke Test ==="
-	@TMPD=$$(mktemp -d); \
-	ALLSTAR_CFG_DIR="$$TMPD" ./sim/allstar_daemon -s -b 127.0.0.1 -w 18089 -H web/index.html >/dev/null 2>&1 & \
-	PID=$$!; sleep 0.5; \
+	@echo "=== Standalone Daemon, Web UI & Security/Auth/HTTPS Smoke Test ==="
+	@set -e; TMPD=$$(mktemp -d); \
+	ALLSTAR_CFG_DIR="$$TMPD" ./sim/allstar_daemon -s -b 127.0.0.1 -w 18089 -T 18091 -H web/index.html >/dev/null 2>&1 & \
+	PID=$$!; trap 'kill $$PID 2>/dev/null || true; wait $$PID 2>/dev/null || true; rm -rf "$$TMPD"' EXIT; \
+	sleep 0.5; \
 	curl -sf http://127.0.0.1:18089/ | grep -q "<title>SDR-AllStar</title>"; \
 	curl -sf http://127.0.0.1:18089/api/allstar/status | grep -q '"ok":true'; \
 	curl -sf http://127.0.0.1:18089/api/allstar/config | grep -q '"ok":true'; \
-	kill $$PID 2>/dev/null || true; wait $$PID 2>/dev/null || true; rm -rf "$$TMPD"; \
-	echo "PASS: Standalone HTTP Web UI + JSON API smoke test passed."
+	curl -sf http://127.0.0.1:18089/api/auth/status | grep -q '"is_https":false'; \
+	curl -sf http://127.0.0.1:18091/api/auth/status | grep -q '"is_https":true'; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -H 'CF-Connecting-IP: 203.0.113.42' http://127.0.0.1:18089/api/allstar/status)" = "403"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://evil.example' -d '{}' http://127.0.0.1:18089/api/auth/config)" = "403"; \
+	curl -sf -X POST -H 'Content-Type: application/json' \
+		-d '{"enabled":true,"username":"admin","new_password":"StrongPass9!"}' \
+		http://127.0.0.1:18089/api/auth/config | grep -q '"enabled":true'; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18089/api/allstar/status)" = "401"; \
+	LOGIN_HDR="$$TMPD/login.hdr"; \
+	TOK=$$(curl -sf -D "$$LOGIN_HDR" -X POST -H 'Content-Type: application/json' \
+		-d '{"username":"admin","password":"StrongPass9!"}' \
+		http://127.0.0.1:18091/api/auth/login | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])'); \
+	grep -qi 'Set-Cookie: asl_auth=.*HttpOnly.*Secure' "$$LOGIN_HDR"; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/status | grep -q '"ok":true'; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/https | grep -q '"ok":true'; \
+	LOGJ=$$(curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/access_log); \
+	echo "$$LOGJ" | grep -q '"LOGIN_OK"'; \
+	echo "$$LOGJ" | grep -q '"REMOTE_LOCKED"'; \
+	echo "$$LOGJ" | grep -q '"CSRF_BLOCKED"'; \
+	echo "PASS: Standalone HTTP Web UI, Auth/RBAC, CSRF, Remote Lockout, HTTPS & Audit Log smoke test passed."
 
 verify: verify-rtl verify-codecs verify-http
 	@echo "=== ALL SDR-ALLSTAR VERIFICATION CHECKS PASSED ==="

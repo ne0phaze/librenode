@@ -435,7 +435,7 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     f->regs[ASL_REG_CTRL]         = ctrl;
 }
 
-// Self-healing AD9361 watchdog: if Maia SDR or an external IIO client retunes AD9361
+// Self-healing AD9361 watchdog: if an external IIO client retunes AD9361
 // sample rate or LO away from AllStar's 1.536 MSPS Low-IF config, restore automatically!
 static int allstar_fpga_check_and_heal(AllstarFpga* f, const AllstarConfig* c) {
     if (!f || !c || f->sim_mode || f->ptt_state) return 0;

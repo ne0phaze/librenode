@@ -65,7 +65,7 @@ for vendor in ("vendor/react.js", "vendor/react-dom.js"):
 
 out.append('</head>\n<body>\n<div id="root"></div>\n')
 
-for jsx in ("icons.jsx", "ui.jsx", "allstar.jsx", "app.jsx"):
+for jsx in ("icons.jsx", "ui.jsx", "security.jsx", "allstar.jsx", "app.jsx"):
     js = transpile_jsx(read_text(jsx), jsx)
     out.append(f"<script>\n{js}</script>\n")
 

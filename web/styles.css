@@ -136,7 +136,6 @@ body {
 .mqtt-chip.up i { background: var(--ok); box-shadow: 0 0 8px var(--ok); animation: pulse 2s infinite; }
 @keyframes pulse { 50% { opacity: 0.4; } }
 
-.maiasdr-frame { width: 100%; height: calc(100vh - 220px); min-height: 500px; border: none; display: block; }
 
 /* ---- Grid + cards ---- */
 .page { opacity: 1; width: 100%; max-width: 100%; min-width: 0; }

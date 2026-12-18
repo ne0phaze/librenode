@@ -266,7 +266,7 @@ module allstar_fm_axi (
     wire signed [15:0] rx_sel_q = loopback_en_iq ? tx_q_iq : (rx_port_sel_iq ? rx2_q_in : rx1_q_in);
     wire               rx_sel_v = loopback_en_iq ? tx_valid_iq : rx_strobe_in;
 
-    // Pass RX straight through to Maia-SDR / IIO waterfall unchanged!
+    // Pass RX straight through to IIO / DMA unchanged!
     assign rx_i_out      = rx1_i_in;
     assign rx_q_out      = rx1_q_in;
     assign rx_strobe_out = rx_strobe_in;

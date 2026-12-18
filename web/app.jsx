@@ -1,5 +1,5 @@
 // ============================================================================
-// app.jsx — SDR-AllStar Standalone Application Shell
+// app.jsx — SDR-AllStar Standalone Application Shell (with Auth, HTTPS & Logs)
 // ============================================================================
 const { useState: useA, useEffect: useAE } = React;
 
@@ -14,9 +14,10 @@ const NAV_SECTIONS = [
     ],
   },
   {
-    group: "Reference",
+    group: "Administration",
     items: [
-      ["guide", "Quick Guide", "book"],
+      ["security", "Security & Logs", "user"],
+      ["guide",    "Quick Guide",     "book"],
     ],
   },
 ];
@@ -26,6 +27,7 @@ const ROUTE_TITLES = {
   allstar_rf:    "RF & Audio",
   allstar_links: "AllStar & EchoLink",
   allstar_dtmf:  "DTMF Controls",
+  security:      "Security & Logs",
   guide:         "Quick Guide",
 };
 
@@ -74,10 +76,11 @@ function QuickGuidePage() {
               </div>
             </div>
             <div>
-              <h3 style={{ margin: "0 0 6px", fontSize: "0.98rem" }}>RF &amp; Bench Tips</h3>
+              <h3 style={{ margin: "0 0 6px", fontSize: "0.98rem" }}>Security &amp; RF Bench Tips</h3>
               <ul className="dim" style={{ margin: "4px 0 0", paddingLeft: 20 }}>
+                <li>Enable Login Protection and Force HTTPS under <b>Security &amp; Logs</b> before exposing your node over a tunnel or WAN.</li>
                 <li>Always connect a band-appropriate low-pass / bandpass filter and dummy load or antenna before transmitting.</li>
-                <li>2m (144–148 MHz) and 1.25m (222–225 MHz) exhibit the lowest clock phase noise on AD936x boards; use a clean linear/low-noise 5V supply.</li>
+                <li>2m (144–148 MHz) and 1.25m (222–225 MHz) exhibit the lowest clock phase noise on AD936x boards; use a clean low-noise 5V supply.</li>
                 <li>Enable RX CTCSS (PL) gating to prevent local RF interference from keying the node, and leave TX PL off unless your handheld requires tone squelch.</li>
                 <li>For inbound links from remote AllStar nodes, forward your configured IAX2 UDP port (default 4569) on your router and toggle <b>Inbound: ON</b>.</li>
               </ul>
@@ -89,7 +92,7 @@ function QuickGuidePage() {
   );
 }
 
-function Sidebar({ route, setRoute, collapsed, mobileOpen, onCloseMobile }) {
+function Sidebar({ route, setRoute, collapsed, mobileOpen, onCloseMobile, auth, onLogout }) {
   const pickRoute = (r) => {
     setRoute(r);
     if (onCloseMobile) onCloseMobile();
@@ -121,19 +124,41 @@ function Sidebar({ route, setRoute, collapsed, mobileOpen, onCloseMobile }) {
                   title={label}
                 >
                   <Icon name={icon} size={20} />
-                  {(!collapsed || mobileOpen) && <span>{label}</span>}
+                  {(!collapsed || mobileOpen) && (
+                    <span>
+                      {label}
+                      {key === "security" && auth.pendingCount > 0 ? ` (${auth.pendingCount})` : ""}
+                    </span>
+                  )}
                   {route === key && <i className="nav-bar" />}
                 </button>
               ))}
             </div>
           ))}
         </nav>
+        <div className="sb-user">
+          <button className={`sb-userbtn ${route === "security" ? "active" : ""}`} onClick={() => pickRoute("security")} title="Security, HTTPS, Users & Audit Log">
+            <div className="sb-avatar"><Icon name="user" size={18} /></div>
+            {(!collapsed || mobileOpen) && (
+              <div className="sb-uinfo">
+                <b>{auth.username || "LAN Admin"}{auth.pendingCount > 0 ? ` · ${auth.pendingCount} pending` : ""}</b>
+                <span className="mono">{auth.enabled ? (auth.role || "viewer") : "Open LAN"}</span>
+              </div>
+            )}
+          </button>
+          {(!collapsed || mobileOpen) && (
+            <button className="sb-logout" onClick={auth.enabled ? () => { if (onCloseMobile) onCloseMobile(); onLogout(); } : () => pickRoute("security")} title={auth.enabled ? "Sign out" : "Configure login password"}>
+              <Icon name="power" size={16} />
+            </button>
+          )}
+        </div>
       </aside>
     </>
   );
 }
 
-function Topbar({ onMenu, route }) {
+function Topbar({ onMenu, route, auth }) {
+  const isHttps = location.protocol === "https:" || !!(auth && auth.isHttps);
   return (
     <header className="topbar">
       <button className="icon-btn" onClick={onMenu} aria-label="Toggle menu"><Icon name="menu" size={20} /></button>
@@ -149,9 +174,12 @@ function Topbar({ onMenu, route }) {
       <div className="top-actions">
         <span className="mqtt-chip up mode-chip" style={{ borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" }}>
           <i style={{ background: "#38bdf8" }} />
-          <span className="chip-full">ALLSTAR FPGA</span>
-          <span className="chip-short">ALLSTAR</span>
+          <span className="chip-full">{isHttps ? "ALLSTAR · HTTPS" : "ALLSTAR FPGA"}</span>
+          <span className="chip-short">{isHttps ? "HTTPS" : "ALLSTAR"}</span>
         </span>
+        {auth && auth.enabled && (
+          <span className="mqtt-chip up mobile-hide"><i />{auth.username} · {auth.role}</span>
+        )}
       </div>
     </header>
   );
@@ -165,10 +193,44 @@ function App() {
   const [collapsed, setCollapsed] = useA(false);
   const [mobileNavOpen, setMobileNavOpen] = useA(false);
   const [isMobile, setIsMobile] = useA(() => (typeof window !== "undefined" ? window.innerWidth <= 820 : false));
+  const [auth, setAuth] = useA({
+    checked: false, enabled: false, allowRegister: true, authenticated: false,
+    viaRemote: false, remoteLocked: false, httpsCert: false, forceHttps: false,
+    httpsPort: 443, isHttps: false, username: "", role: "admin", callsign: "", pendingCount: 0,
+  });
 
-  useAE(() => {
-    location.hash = route;
-  }, [route]);
+  const refreshAuth = () => {
+    fetch("/api/auth/status", { cache: "no-store", credentials: "same-origin", headers: secHeaders(false) })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((a) => {
+        if (a && a.ok) {
+          setAuth({
+            checked: true,
+            enabled: !!a.enabled,
+            allowRegister: a.allow_register !== false,
+            authenticated: !!a.authenticated,
+            viaRemote: !!a.via_remote,
+            remoteLocked: !!a.remote_locked,
+            httpsCert: !!a.https_cert,
+            forceHttps: !!a.force_https,
+            httpsPort: Number(a.https_port || 443),
+            isHttps: !!a.is_https,
+            username: a.username || "",
+            role: a.role || "none",
+            callsign: a.callsign || "",
+            pendingCount: Number(a.pending_count || 0),
+          });
+        } else {
+          setAuth((prev) => ({ ...prev, checked: true, authenticated: false }));
+        }
+      })
+      .catch(() => {
+        setAuth((prev) => ({ ...prev, checked: true, authenticated: false }));
+      });
+  };
+
+  useAE(() => { refreshAuth(); }, []);
+  useAE(() => { location.hash = route; }, [route]);
 
   useAE(() => {
     const mq = window.matchMedia("(max-width: 820px)");
@@ -188,13 +250,33 @@ function App() {
     };
   }, []);
 
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: secHeaders(true), body: "{}" }).catch(() => {});
+    setAslAuthToken("");
+    refreshAuth();
+  };
+
+  if (!auth.checked) {
+    return (
+      <div style={{ minHeight: "100dvh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)", color: "var(--dim)", fontFamily: "IBM Plex Mono, monospace", fontSize: "0.85rem" }}>
+        Checking station security...
+      </div>
+    );
+  }
+  if (auth.remoteLocked) return <RemoteLockedScreen />;
+  if (auth.enabled && !auth.authenticated) return <LoginGate allowRegister={auth.allowRegister} onLoggedIn={refreshAuth} />;
+
+  const isAdmin = !auth.enabled || auth.role === "admin";
+  const canOperate = !auth.enabled || auth.role === "admin" || auth.role === "operator";
+
   const renderPage = () => {
     switch (route) {
-      case "allstar_rf":    return <AllstarRfPage isAdmin={true} />;
-      case "allstar_links": return <AllstarLinksPage isAdmin={true} />;
-      case "allstar_dtmf":  return <AllstarDtmfPage isAdmin={true} />;
+      case "allstar_rf":    return <AllstarRfPage isAdmin={isAdmin} />;
+      case "allstar_links": return <AllstarLinksPage isAdmin={isAdmin} />;
+      case "allstar_dtmf":  return <AllstarDtmfPage isAdmin={isAdmin} />;
+      case "security":      return <SecurityPage auth={auth} isAdmin={isAdmin} onAuthChanged={refreshAuth} />;
       case "guide":         return <QuickGuidePage />;
-      default:              return <AllstarNodePage isAdmin={true} canOperate={true} />;
+      default:              return <AllstarNodePage isAdmin={isAdmin} canOperate={canOperate} />;
     }
   };
 
@@ -206,11 +288,14 @@ function App() {
         collapsed={isMobile ? false : collapsed}
         mobileOpen={isMobile && mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
+        auth={auth}
+        onLogout={handleLogout}
       />
       <div className="main">
         <Topbar
           onMenu={() => (isMobile ? setMobileNavOpen((o) => !o) : setCollapsed((c) => !c))}
           route={route}
+          auth={auth}
         />
         <div className="scroll" key={route}>{renderPage()}</div>
       </div>

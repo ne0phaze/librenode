@@ -4,32 +4,90 @@
 # ============================================================================
 DAEMON=/usr/bin/allstar_daemon
 UI_HTML=/usr/share/sdr-allstar/index.html
+CFG_DIR=/boot/allstar
+CRT="$CFG_DIR/server.crt"
+KEY="$CFG_DIR/server.key"
 PIDFILE=/var/run/allstar_daemon.pid
+TLS_PIDS=/tmp/allstar_tls.pids
 LOGFILE=/tmp/allstar_daemon.log
-PORT="${ALLSTAR_HTTP_PORT:-8089}"
+PORT="${ALLSTAR_HTTP_PORT:-80}"
+TLS_BACKEND_PORT="${ALLSTAR_TLS_BACKEND_PORT:-8091}"
 
 # Restore persistent binaries from /boot/allstar on volatile ramfs Linux images
-if [ ! -x "$DAEMON" ] && [ -x /boot/allstar/allstar_daemon ]; then
-    cp /boot/allstar/allstar_daemon "$DAEMON"
+if [ ! -x "$DAEMON" ] && [ -x "$CFG_DIR/allstar_daemon" ]; then
+    cp "$CFG_DIR/allstar_daemon" "$DAEMON"
     chmod +x "$DAEMON"
 fi
-if [ ! -f "$UI_HTML" ] && [ -f /boot/allstar/index.html ]; then
+if [ ! -f "$UI_HTML" ] && [ -f "$CFG_DIR/index.html" ]; then
     mkdir -p /usr/share/sdr-allstar
-    cp /boot/allstar/index.html "$UI_HTML"
+    cp "$CFG_DIR/index.html" "$UI_HTML"
 fi
 
+ensure_cert() {
+    mkdir -p "$CFG_DIR" 2>/dev/null || true
+    if [ ! -s "$CRT" ] || [ ! -s "$KEY" ]; then
+        if command -v openssl >/dev/null 2>&1; then
+            openssl req -x509 -newkey rsa:2048 -nodes \
+                -keyout "$KEY" -out "$CRT" -days 3650 \
+                -subj "/CN=sdr-allstar.local/O=SDR-AllStar" >/dev/null 2>&1 || true
+            chmod 600 "$KEY" 2>/dev/null || true
+        fi
+    fi
+}
+
+write_openssl_cnf() {
+    cat > /tmp/allstar_openssl.cnf << 'EOF'
+openssl_conf = default_conf
+[default_conf]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+MinProtocol = TLSv1.2
+Ciphersuites = TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256
+CipherString = ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256
+EOF
+}
+
+stop_tls() {
+    if [ -f "$TLS_PIDS" ]; then
+        while read -r p; do
+            [ -n "$p" ] && kill "$p" 2>/dev/null || true
+        done < "$TLS_PIDS"
+        rm -f "$TLS_PIDS"
+    fi
+}
+
+start_tls() {
+    stop_tls
+    ensure_cert
+    if command -v socat >/dev/null 2>&1 && [ -s "$CRT" ] && [ -s "$KEY" ]; then
+        write_openssl_cnf
+        OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+            OPENSSL-LISTEN:443,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
+            "TCP:127.0.0.1:$TLS_BACKEND_PORT,nodelay" >/dev/null 2>&1 </dev/null &
+        echo "$!" >> "$TLS_PIDS"
+        OPENSSL_CONF=/tmp/allstar_openssl.cnf socat \
+            OPENSSL-LISTEN:8489,reuseaddr,fork,nodelay,cert="$CRT",key="$KEY",verify=0 \
+            "TCP:127.0.0.1:$TLS_BACKEND_PORT,nodelay" >/dev/null 2>&1 </dev/null &
+        echo "$!" >> "$TLS_PIDS"
+    fi
+}
+
 start() {
-    echo "Starting SDR-AllStar daemon on port $PORT..."
+    echo "Starting SDR-AllStar daemon on HTTP :$PORT and HTTPS :443/:8489..."
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
         echo "allstar_daemon already running."
         return 0
     fi
-    nohup "$DAEMON" -b 0.0.0.0 -w "$PORT" -H "$UI_HTML" > "$LOGFILE" 2>&1 < /dev/null &
+    start_tls
+    nohup "$DAEMON" -b 0.0.0.0 -w "$PORT" -T "$TLS_BACKEND_PORT" -H "$UI_HTML" > "$LOGFILE" 2>&1 < /dev/null &
     echo $! > "$PIDFILE"
 }
 
 stop() {
     echo "Stopping SDR-AllStar daemon..."
+    stop_tls
     if [ -f "$PIDFILE" ]; then
         kill "$(cat "$PIDFILE")" 2>/dev/null || true
         rm -f "$PIDFILE"
@@ -38,9 +96,10 @@ stop() {
 }
 
 case "$1" in
-    start)   start ;;
-    stop)    stop ;;
-    restart) stop; sleep 1; start ;;
-    *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+    start)      start ;;
+    stop)       stop ;;
+    restart)    stop; sleep 1; start ;;
+    reload-tls) start_tls ;;
+    *)          echo "Usage: $0 {start|stop|restart|reload-tls}"; exit 1 ;;
 esac
 exit 0

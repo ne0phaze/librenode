@@ -7,7 +7,8 @@ Turn a Zynq-7020 + AD9361/AD9363 SDR board (**LibreSDR**, **PlutoSky R2**, and c
 Everything runs directly on the SDR board:
 - **FPGA Hardware DSP (`rtl/allstar_*.v`)**: Full NBFM modulator & demodulator (25 kHz Wide / 12.5 kHz Narrow), Low-IF (`±192 kHz = Fs/8`) DC/LO-leakage immunity, hardware Goertzel CTCSS (PL) & Golay(23,12) DCS encoder/decoder, 8-tone Goertzel hardware DTMF decoder with audio muting gate, courtesy roger beep, and FCC Part 97.119 Morse CW station ID.
 - **Standalone C IAX2 & EchoLink Engine (`sw/`)**: Direct AllStarLink registration & DNS SRV node lookup, outbound & optional inbound IAX2 linking, RFC 5456 `CALLTOKEN` + `NEW` retransmission/timeouts, **7 audio codecs** in quality-priority order, and an encrypted credential vault (`0600`, device-bound SHA-256 CTR).
-- **Responsive Web Dashboard (`web/`)**: Self-contained offline single-file UI with desktop & smartphone portrait layouts, live RF S-Meter, FM Deviation meter, real-time AllStar Audio VU meter, Node TX Keyed indicator, interactive DTMF keypad, WWARA frequency picker, and custom DTMF macro editor.
+- **Responsive Web Dashboard (`web/`)**: Self-contained offline single-file UI with desktop & smartphone portrait layouts, live RF S-Meter, FM Deviation meter, real-time AllStar Audio VU meter, Node TX Keyed indicator, interactive DTMF keypad, WWARA frequency picker, custom DTMF macro editor, and a full **Security & Logs** management screen.
+- **Built-in HTTPS/TLS, Login Screen, RBAC & Audit Logging**: Auto-generated RSA-2048 self-signed TLS certificates on first boot (HTTPS on `:443` / `:8489`, optional Force-HTTPS redirect, custom PEM cert/key upload), hardened PBKDF2-style 10,000-iteration salted SHA-256 login screen, multi-user Role-Based Access Control (`admin` / `operator` / `viewer`) with self-service callsign registration & admin approval queue, automatic remote/tunnel fresh-install lockout until LAN password setup, CSRF origin protection, exponential-backoff brute-force rate limiting, and a persistent filterable security audit log.
 
 ---
 
@@ -20,7 +21,7 @@ Everything runs directly on the SDR board:
 | **FM / PL / DCS / DTMF / CW** | Pure FPGA hardware DSP (`1.536 MSPS` Low-IF) | Software + SA818 / soundcard |
 | **Asterisk / OS Setup** | None — single static ARM binary + FPGA bitstream | Full Debian + Asterisk + `app_rpt` |
 | **Audio Codecs** | **7 codecs** (`SLIN 128k` → `ULAW` → `ALAW` → `G.726` → `G.726-AAL2` → `ADPCM` → `GSM 13k`) | Configured in `iax.conf` |
-| **Web Control** | Built-in responsive desktop & smartphone UI | Separate Allmon / Supermon setup |
+| **Web Control & Security** | Built-in responsive UI, HTTPS (`:443`), Login Screen, RBAC, Audit Log | Separate Allmon / Supermon + reverse proxy |
 
 ---
 
@@ -62,6 +63,18 @@ Both outbound and inbound IAX2 links negotiate the highest-quality shared codec 
 
 ---
 
+## Security, HTTPS & Multi-User Access
+
+Open the **Security & Logs** page in the sidebar to configure device security:
+
+- **Automatic HTTPS / TLS (`:443` & `:8489`)**: On first boot, `S99allstar` generates a persistent RSA-2048 self-signed certificate (`/boot/allstar/server.crt` & `0600` `server.key`) using fast ARM NEON cipher suites (`ChaCha20-Poly1305` / `AES-128-GCM`). From the Web UI you can download the `.crt` to trust on your devices, regenerate the self-signed cert, upload a custom PEM certificate & private key (e.g. Let's Encrypt / local CA), and toggle **Force HTTPS Redirect**.
+- **Login Screen & Strong Password Policy**: Enable authentication from the LAN with salted 10,000-iteration SHA-256 hashing, `HttpOnly` + `SameSite=Lax` + `Secure` session cookies, per-IP exponential-backoff rate limiting, and strict cross-origin CSRF enforcement.
+- **Remote / Tunnel Fresh-Install Lockout**: If exposed via a reverse proxy or tunnel (e.g. Cloudflare Tunnel) before a password is set, remote visitors are automatically locked out until an administrator enables password protection from the local LAN.
+- **Role-Based Access Control (RBAC)**: Optionally allow operators to request accounts (with amateur callsign validation) and approve them as `viewer` (read-only telemetry), `operator` (connect/disconnect, DTMF, parrot), or `admin` (RF config, credentials, HTTPS, user management, audit logs).
+- **Persistent Security Audit Log**: Records logins, failed attempts, lockouts, CSRF blocks, RF/config changes, node connects/disconnects, and user approvals in `/boot/allstar/access.log` (`0600`), viewable and filterable directly in the dashboard.
+
+---
+
 ## RF & Hardware Bench Notes
 
 - **Filtering & Attenuation**: AD936x outputs are wideband unfiltered RF. Always place an appropriate low-pass / bandpass filter on the TX port and test into a dummy load before going on the air.
@@ -87,7 +100,7 @@ make verify
 Runs:
 1. **Verilator FPGA RTL QA (`sim/tb_allstar_fm.cpp`)** — 9 full-DSP checks covering hard TX mute, NBFM loopback SINAD, CTCSS/DCS encode/decode, hardware DTMF decode, Morse CW ID, Wide/Narrow selectivity & desense, 1.536 MSPS CIC aliasing immunity, and ±192 kHz Low-IF DC/PL buzz rejection (`-67.2 dB`).
 2. **7-Codec & Crypto QA (`sim/test_allstar_codecs.c`)** — FIPS 180-4 SHA-256 NIST vector, codec priority ordering, and round-trip SNR verification for all 7 codecs.
-3. **Standalone HTTP & UI Smoke Test** — launches `sim/allstar_daemon -s` serving the bundled `web/index.html` and verifies `/`, `/api/allstar/status`, and `/api/allstar/config`.
+3. **Standalone HTTP, UI & Security Smoke Test** — launches `sim/allstar_daemon -s` with both HTTP and loopback TLS backend sockets, serving `web/index.html` and verifying RF APIs, HTTPS detection (`Secure` cookies), remote fresh-install lockout (`403`), cross-origin CSRF rejection (`403`), password protection (`401` → login → `200`), HTTPS admin API, and audit log event recording.
 
 ### Cross-Compile ARM Binary & Package Releases
 ```bash

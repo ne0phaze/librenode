@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "allstar_config.h"
+#include "allstar_auth.h"
 #include "allstar_fpga.h"
 #include "allstar_audio_dsp.h"
 #include "allstar_net.h"
@@ -426,7 +427,7 @@ static void* allstar_dsp_thread(void* arg) {
         allstar_net_try_register(&d->net, &d->cfg);
         allstar_net_poll(&d->net, &d->cfg);
 
-        // 1b. Every 2 s when idle, verify AD9361 wasn't retuned externally (e.g. Maia SDR)
+        // 1b. Every 2 s when idle, verify AD9361 wasn't retuned externally via IIO
         if (!d->fpga.sim_mode && !d->fpga.ptt_state && (now - d->last_rf_heal_check_ts) >= 2) {
             d->last_rf_heal_check_ts = now;
             if (allstar_fpga_check_and_heal(&d->fpga, &d->cfg)) {
@@ -791,7 +792,7 @@ static void build_wifi_json(char* out, size_t sz) {
     allstar_json_esc(state, e_st, sizeof(e_st));
     snprintf(out, sz,
              "{\"ok\":true,\"present\":%s,\"interface\":\"wlan0\",\"state\":\"%s\","
-             "\"ssid\":\"%s\",\"ip\":\"%s\",\"note\":\"Plug a supported USB Wi-Fi dongle (RT5370 / RTL8192CU / RTL8188EU) into the LibreSDR USB-OTG port.\"}",
+             "\"ssid\":\"%s\",\"ip\":\"%s\",\"note\":\"Plug a supported USB Wi-Fi dongle (RT5370 / RTL8192CU / RTL8188EU) into the SDR USB-OTG port.\"}",
              present ? "true" : "false", e_st, e_ssid, e_ip);
 }
 
@@ -819,7 +820,7 @@ static int apply_wifi_config(const char* ssid, const char* psk, char* err, size_
         }
     }
     if (access("/sys/class/net/wlan0", F_OK) != 0) {
-        snprintf(err, err_sz, "No USB Wi-Fi adapter (wlan0) detected on this LibreSDR");
+        snprintf(err, err_sz, "No USB Wi-Fi adapter (wlan0) detected on this SDR");
         return -1;
     }
     FILE* f = fopen("/etc/wpa_supplicant.conf", "w");
@@ -995,22 +996,42 @@ static void write_all_fd(int fd, const void* buf, size_t len) {
     }
 }
 
-static void send_http_json(int fd, int code, const char* st, const char* json) {
-    char hdr[512];
+static void send_http_json_cookie(int fd, int code, const char* st, const char* json, const char* extra_hdr) {
+    char hdr[1024];
     size_t blen = strlen(json);
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 %d %s\r\n"
                       "Content-Type: application/json\r\n"
-                      "Access-Control-Allow-Origin: *\r\n"
-                      "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-                      "Access-Control-Allow-Headers: Content-Type, Authorization, X-Auth-Token\r\n"
+                      "X-Content-Type-Options: nosniff\r\n"
+                      "X-Frame-Options: SAMEORIGIN\r\n"
+                      "Referrer-Policy: same-origin\r\n"
                       "Cache-Control: no-store\r\n"
+                      "%s"
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",
-                      code, st, blen);
+                      code, st, (extra_hdr && extra_hdr[0]) ? extra_hdr : "", blen);
     if (hl > 0) write_all_fd(fd, hdr, (size_t)hl);
     if (blen > 0) write_all_fd(fd, json, blen);
 }
+
+static void send_http_json(int fd, int code, const char* st, const char* json) {
+    send_http_json_cookie(fd, code, st, json, NULL);
+}
+
+static void send_http_redirect(int fd, const char* location) {
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 302 Found\r\n"
+                      "Location: %s\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Content-Length: 0\r\n"
+                      "Connection: close\r\n\r\n",
+                      location);
+    if (hl > 0) write_all_fd(fd, hdr, (size_t)hl);
+}
+
+static AslRateTable g_login_rl;
+static AslRateTable g_reg_rl;
 
 static char g_html_path[256] = "";
 
@@ -1022,6 +1043,7 @@ static void send_http_html_file(int fd, const char* fpath) {
         size_t blen = strlen(fallback);
         int hl = snprintf(hdr, sizeof(hdr),
                           "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                          "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n"
                           "Cache-Control: no-cache\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                           blen);
         if (hl > 0) write_all_fd(fd, hdr, (size_t)hl);
@@ -1044,9 +1066,11 @@ static void send_http_html_file(int fd, const char* fpath) {
     }
     size_t got = fread(buf, 1, (size_t)fsz, f);
     fclose(f);
-    char hdr[256];
+    char hdr[320];
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                      "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n"
+                      "Referrer-Policy: same-origin\r\n"
                       "Cache-Control: no-cache\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                       got);
     if (hl > 0) write_all_fd(fd, hdr, (size_t)hl);
@@ -1054,14 +1078,59 @@ static void send_http_html_file(int fd, const char* fpath) {
     free(buf);
 }
 
-static void handle_http_client(int cfd) {
-    char* req = (char*)calloc(1, 32768);
+static void asl_extract_host_hdr(const char* req, char* out, size_t sz) {
+    out[0] = '\0';
+    const char* hdr_end = strstr(req, "\r\n\r\n");
+    const char* h = strcasestr(req, "\r\nHost:");
+    if (!h || (hdr_end && h >= hdr_end)) return;
+    h += 7;
+    while (*h == ' ' || *h == '\t') h++;
+    size_t i = 0;
+    while (h[i] && h[i] != '\r' && h[i] != '\n' && h[i] != ':' && h[i] != '/' && i + 1 < sz) {
+        out[i] = h[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+// Decode a JSON string that may contain \n escapes (for PEM cert/key uploads)
+static int asl_jstr_pem(const char* json, const char* key, char* out, size_t out_sz) {
+    if (!json || !key || !out || out_sz < 2) return -1;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(json, pat);
+    if (!p) return -1;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return -1;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return -1;
+    p++;
+    size_t o = 0;
+    while (*p && *p != '"' && o + 1 < out_sz) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[o++] = '\n';
+            else if (*p == 'r') out[o++] = '\r';
+            else if (*p == 't') out[o++] = '\t';
+            else out[o++] = *p;
+            p++;
+        } else {
+            out[o++] = *p++;
+        }
+    }
+    out[o] = '\0';
+    return (*p == '"') ? 0 : -1;
+}
+
+static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
+    char* req = (char*)calloc(1, 65536);
     if (!req) { close(cfd); return; }
     ssize_t total = 0;
     struct timeval tv = {2, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    while (total < 32767) {
-        ssize_t n = read(cfd, req + total, (size_t)(32767 - total));
+    while (total < 65535) {
+        ssize_t n = read(cfd, req + total, (size_t)(65535 - total));
         if (n <= 0) break;
         total += n;
         req[total] = '\0';
@@ -1075,17 +1144,487 @@ static void handle_http_client(int cfd) {
     }
     if (total <= 0) { free(req); close(cfd); return; }
 
-    char method[16] = "", path[256] = "";
-    if (sscanf(req, "%15s %255s", method, path) != 2) { free(req); close(cfd); return; }
+    char method[16] = "", raw_path[256] = "", path[256] = "";
+    if (sscanf(req, "%15s %255s", method, raw_path) != 2) { free(req); close(cfd); return; }
+    snprintf(path, sizeof(path), "%s", raw_path);
     char* q = strchr(path, '?');
     if (q) *q = '\0';
+    if (!asl_path_is_safe(raw_path)) {
+        send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid path\"}");
+        free(req); close(cfd); return;
+    }
     const char* body = strstr(req, "\r\n\r\n");
     body = body ? (body + 4) : "";
+
+    char client_ip[48] = "";
+    asl_auth_client_ip(req, peer_ip, client_ip);
+    int is_https = forced_https || asl_req_is_https(req);
+    int via_remote = asl_req_is_remote(req, peer_ip);
+    AslAuthConfig ac_cur;
+    asl_auth_load(&ac_cur);
+    int remote_locked = (via_remote && !ac_cur.enabled) ? 1 : 0;
+
+    AslHttpsConfig hc;
+    asl_https_load(&hc);
+
+    // Optional Force-HTTPS redirect for plain HTTP browser hits when cert is installed
+    if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) &&
+        hc.force_https && !is_https && asl_https_cert_present()) {
+        char host[128] = "";
+        asl_extract_host_hdr(req, host, sizeof(host));
+        if (host[0]) {
+            char loc[256];
+            if (hc.https_port == 443) snprintf(loc, sizeof(loc), "https://%s/", host);
+            else snprintf(loc, sizeof(loc), "https://%s:%d/", host, hc.https_port);
+            send_http_redirect(cfd, loc);
+            free(req); close(cfd); return;
+        }
+    }
+
+    // Block cross-site CSRF on all state-changing requests
+    if (strcmp(method, "POST") == 0 && !asl_origin_allowed(req)) {
+        asl_access_log(client_ip, "", "none", "CSRF_BLOCKED", path);
+        send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Cross-origin request rejected\"}");
+        free(req); close(cfd); return;
+    }
+
+    int auth_en = 0, req_role = ASL_ROLE_NONE;
+    char req_user[32] = "";
+    int req_authed = asl_auth_check_request_role_ex(req, raw_path, peer_ip, &auth_en, req_user, sizeof(req_user), &req_role);
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
     } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
         send_http_html_file(cfd, g_html_path);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/status") == 0) {
+        char cs[16] = "", pcs[16] = "";
+        if (req_authed && req_user[0]) asl_users_get_callsign(req_user, cs, sizeof(cs), pcs, sizeof(pcs));
+        int pend = (req_authed && asl_role_is_admin(req_role)) ? asl_users_count_pending() : 0;
+        char resp[640];
+        snprintf(resp, sizeof(resp),
+                 "{\"ok\":true,\"enabled\":%s,\"allow_register\":%s,\"authenticated\":%s,"
+                 "\"via_remote\":%s,\"remote_locked\":%s,"
+                 "\"https_cert\":%s,\"force_https\":%s,\"https_port\":%d,\"is_https\":%s,"
+                 "\"username\":\"%s\",\"role\":\"%s\",\"callsign\":\"%s\",\"pending_count\":%d}",
+                 auth_en ? "true" : "false",
+                 ac_cur.allow_register ? "true" : "false",
+                 req_authed ? "true" : "false",
+                 via_remote ? "true" : "false",
+                 remote_locked ? "true" : "false",
+                 asl_https_cert_present() ? "true" : "false",
+                 hc.force_https ? "true" : "false",
+                 hc.https_port,
+                 is_https ? "true" : "false",
+                 req_authed ? req_user : "",
+                 req_authed ? asl_role_to_str(req_role) : "none",
+                 cs, pend);
+        send_http_json(cfd, 200, "OK", resp);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/login") == 0) {
+        long wait_s = 0;
+        if (remote_locked) {
+            asl_access_log(client_ip, "", "none", "REMOTE_LOCKED", "Blocked remote login before LAN password setup");
+            send_http_json(cfd, 403, "Forbidden",
+                           "{\"ok\":false,\"remote_locked\":true,\"error\":\"Remote access is locked until password protection is enabled from the local network (LAN).\"}");
+        } else if (!asl_rl_check(&g_login_rl, client_ip, &wait_s)) {
+            char detail[96], resp[160];
+            snprintf(detail, sizeof(detail), "Login rate-limited (%lds wait)", wait_s);
+            asl_access_log(client_ip, "", "none", "RATE_LIMITED", detail);
+            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"Too many login attempts — retry in %ld s\"}", wait_s);
+            send_http_json(cfd, 429, "Too Many Requests", resp);
+        } else {
+            char u_in[48] = "", p_in[140] = "";
+            int rem = 1;
+            (void)asl_jstr(body, "username", u_in, sizeof(u_in));
+            (void)asl_jstr(body, "password", p_in, sizeof(p_in));
+            (void)asl_jbool(body, "remember", &rem);
+            AslUser users[ASL_AUTH_MAX_USERS];
+            int ucnt = asl_users_load(users);
+            int idx = asl_users_find(users, ucnt, u_in);
+            int ok_pw = 0;
+            char matched_user[32] = "", matched_role[16] = "viewer";
+            if (idx >= 0) {
+                if (strcmp(users[idx].status, "active") == 0) {
+                    char calc[65];
+                    asl_auth_hash_pw(users[idx].salt, p_in, calc);
+                    if (asl_ct_eq(calc, users[idx].hash)) {
+                        ok_pw = 1;
+                        snprintf(matched_user, sizeof(matched_user), "%s", users[idx].username);
+                        snprintf(matched_role, sizeof(matched_role), "%s", users[idx].role);
+                    }
+                }
+            } else if (ac_cur.enabled && ac_cur.username[0] && strcasecmp(u_in, ac_cur.username) == 0 && strlen(ac_cur.hash) == 64) {
+                char calc[65];
+                asl_auth_hash_pw(ac_cur.salt, p_in, calc);
+                if (asl_ct_eq(calc, ac_cur.hash)) {
+                    ok_pw = 1;
+                    snprintf(matched_user, sizeof(matched_user), "%s", ac_cur.username);
+                    snprintf(matched_role, sizeof(matched_role), "admin");
+                }
+            }
+            if (!ok_pw) {
+                asl_rl_record_fail(&g_login_rl, client_ip, 5, 30);
+                char det[96];
+                snprintf(det, sizeof(det), "Failed login for user '%.31s'", u_in);
+                asl_access_log(client_ip, u_in, "none", "LOGIN_FAIL", det);
+                send_http_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"Invalid username or password\"}");
+            } else {
+                asl_rl_clear(&g_login_rl, client_ip);
+                long ttl = rem ? (7L * 86400L) : (12L * 3600L);
+                char tok[65] = "";
+                if (asl_auth_session_create(matched_user, matched_role, ttl, tok) != 0) {
+                    send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed to create session\"}");
+                } else {
+                    asl_access_log(client_ip, matched_user, matched_role, "LOGIN_OK", is_https ? "HTTPS login" : "HTTP login");
+                    char cookie_hdr[256], resp[256];
+                    snprintf(cookie_hdr, sizeof(cookie_hdr),
+                             "Set-Cookie: asl_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
+                             tok, is_https ? "; Secure" : "", ttl);
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":true,\"token\":\"%s\",\"username\":\"%s\",\"role\":\"%s\",\"expires_in\":%ld}",
+                             tok, matched_user, matched_role, ttl);
+                    send_http_json_cookie(cfd, 200, "OK", resp, cookie_hdr);
+                }
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/register") == 0) {
+        long wait_s = 0;
+        if (remote_locked || !ac_cur.enabled) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Account registration requires password protection to be enabled first.\"}");
+        } else if (!ac_cur.allow_register) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"New account requests are currently disabled by the administrator.\"}");
+        } else if (!asl_rl_check(&g_reg_rl, client_ip, &wait_s)) {
+            char resp[160];
+            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"Too many requests — retry in %ld s\"}", wait_s);
+            send_http_json(cfd, 429, "Too Many Requests", resp);
+        } else {
+            char u_raw[48] = "", u_clean[32] = "", cs_raw[24] = "", cs_clean[16] = "", note_raw[96] = "", note_clean[64] = "", pw[140] = "", pw_err[128] = "";
+            (void)asl_jstr(body, "username", u_raw, sizeof(u_raw));
+            (void)asl_jstr(body, "callsign", cs_raw, sizeof(cs_raw));
+            (void)asl_jstr(body, "note", note_raw, sizeof(note_raw));
+            (void)asl_jstr(body, "password", pw, sizeof(pw));
+            asl_auth_sanitize_user(u_raw, u_clean, sizeof(u_clean));
+            asl_auth_sanitize_text(note_raw, note_clean, sizeof(note_clean));
+            AslUser users[ASL_AUTH_MAX_USERS];
+            int ucnt = asl_users_load(users);
+            int pend_cnt = 0;
+            for (int i = 0; i < ucnt; ++i) if (strcmp(users[i].status, "pending") == 0) pend_cnt++;
+            if (strlen(u_clean) < 3) {
+                send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Username must be 3–24 letters/digits\"}");
+            } else if (!asl_auth_validate_callsign(cs_raw, cs_clean, sizeof(cs_clean))) {
+                send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Valid amateur callsign is required (e.g. N0CALL)\"}");
+            } else if (!asl_auth_validate_password(u_clean, pw, pw_err, sizeof(pw_err))) {
+                char e[192], resp[256];
+                allstar_json_esc(pw_err, e, sizeof(e));
+                snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
+                send_http_json(cfd, 400, "Bad Request", resp);
+            } else if (asl_users_find(users, ucnt, u_clean) >= 0) {
+                send_http_json(cfd, 409, "Conflict", "{\"ok\":false,\"error\":\"Username already exists\"}");
+            } else if (ucnt >= ASL_AUTH_MAX_USERS || pend_cnt >= ASL_AUTH_MAX_PENDING) {
+                send_http_json(cfd, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"Pending account queue is full\"}");
+            } else {
+                AslUser nu;
+                memset(&nu, 0, sizeof(nu));
+                snprintf(nu.username, sizeof(nu.username), "%s", u_clean);
+                snprintf(nu.callsign, sizeof(nu.callsign), "%s", cs_clean);
+                snprintf(nu.role, sizeof(nu.role), "viewer");
+                snprintf(nu.status, sizeof(nu.status), "pending");
+                snprintf(nu.note, sizeof(nu.note), "%s", note_clean);
+                nu.created = (long long)time(NULL);
+                (void)asl_rand_hex(16, nu.salt);
+                asl_auth_hash_pw(nu.salt, pw, nu.hash);
+                users[ucnt++] = nu;
+                if (asl_users_save(users, ucnt) != 0) {
+                    send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Could not save user request\"}");
+                } else {
+                    asl_rl_record_fail(&g_reg_rl, client_ip, 3, 60);
+                    char det[128];
+                    snprintf(det, sizeof(det), "New account request '%s' (%s)", nu.username, nu.callsign);
+                    asl_access_log(client_ip, nu.username, "pending", "REGISTER_REQ", det);
+                    send_http_json(cfd, 200, "OK", "{\"ok\":true,\"message\":\"Access request submitted — awaiting administrator approval.\"}");
+                }
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/logout") == 0) {
+        char tok[65] = "";
+        if (asl_auth_extract_token(req, raw_path, tok)) {
+            asl_auth_session_revoke(tok);
+        }
+        if (req_user[0]) asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "LOGOUT", "User signed out");
+        send_http_json_cookie(cfd, 200, "OK", "{\"ok\":true}",
+                              "Set-Cookie: asl_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n");
+    } else if (!req_authed) {
+        if (remote_locked) {
+            asl_access_log(client_ip, "", "none", "REMOTE_LOCKED", path);
+            send_http_json(cfd, 403, "Forbidden",
+                           "{\"ok\":false,\"remote_locked\":true,\"error\":\"Remote access locked until password protection is enabled from LAN\"}");
+        } else {
+            send_http_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"Authentication required\"}");
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/config") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            int want_en = ac_cur.enabled;
+            (void)asl_jbool(body, "enabled", &want_en);
+            char cur_pw[140] = "", new_pw[140] = "", new_user[48] = "", clean_u[32] = "", pw_err[128] = "";
+            (void)asl_jstr(body, "current_password", cur_pw, sizeof(cur_pw));
+            (void)asl_jstr(body, "new_password", new_pw, sizeof(new_pw));
+            (void)asl_jstr(body, "username", new_user, sizeof(new_user));
+            asl_auth_sanitize_user(new_user[0] ? new_user : (ac_cur.username[0] ? ac_cur.username : "admin"), clean_u, sizeof(clean_u));
+            if (!clean_u[0]) snprintf(clean_u, sizeof(clean_u), "admin");
+
+            if (!want_en && via_remote) {
+                send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Password protection cannot be disabled over a remote connection\"}");
+            } else {
+                // Verify current password when changing existing enabled auth
+                int pw_ok = 1;
+                if (ac_cur.enabled && strlen(ac_cur.hash) == 64) {
+                    char calc[65];
+                    asl_auth_hash_pw(ac_cur.salt, cur_pw, calc);
+                    if (!asl_ct_eq(calc, ac_cur.hash)) pw_ok = 0;
+                }
+                if (!pw_ok) {
+                    asl_access_log(client_ip, req_user, "admin", "AUTH_CFG_FAIL", "Wrong current password");
+                    send_http_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"Current password is incorrect\"}");
+                } else if (want_en && !new_pw[0] && strlen(ac_cur.hash) != 64) {
+                    send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Set an admin password to enable login protection\"}");
+                } else if (new_pw[0] && !asl_auth_validate_password(clean_u, new_pw, pw_err, sizeof(pw_err))) {
+                    char e[192], resp[256];
+                    allstar_json_esc(pw_err, e, sizeof(e));
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
+                    send_http_json(cfd, 400, "Bad Request", resp);
+                } else {
+                    AslAuthConfig nxt = ac_cur;
+                    nxt.enabled = want_en ? 1 : 0;
+                    snprintf(nxt.username, sizeof(nxt.username), "%s", clean_u);
+                    if (new_pw[0]) {
+                        (void)asl_rand_hex(16, nxt.salt);
+                        asl_auth_hash_pw(nxt.salt, new_pw, nxt.hash);
+                    }
+                    if (asl_auth_save(&nxt) != 0) {
+                        send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed to save auth.json\"}");
+                    } else {
+                        // Sync primary admin row in users.json
+                        AslUser users[ASL_AUTH_MAX_USERS];
+                        int ucnt = asl_users_load(users);
+                        int idx = asl_users_find(users, ucnt, nxt.username);
+                        if (idx < 0 && ucnt < ASL_AUTH_MAX_USERS) {
+                            idx = ucnt++;
+                            memset(&users[idx], 0, sizeof(AslUser));
+                            snprintf(users[idx].username, sizeof(users[idx].username), "%s", nxt.username);
+                            snprintf(users[idx].note, sizeof(users[idx].note), "Primary administrator");
+                            users[idx].created = (long long)time(NULL);
+                        }
+                        if (idx >= 0) {
+                            snprintf(users[idx].role, sizeof(users[idx].role), "admin");
+                            snprintf(users[idx].status, sizeof(users[idx].status), "active");
+                            snprintf(users[idx].salt, sizeof(users[idx].salt), "%s", nxt.salt);
+                            snprintf(users[idx].hash, sizeof(users[idx].hash), "%s", nxt.hash);
+                            (void)asl_users_save(users, ucnt);
+                        }
+                        asl_auth_sessions_clear();
+                        char tok[65] = "", cookie_hdr[256] = "", resp[256];
+                        if (nxt.enabled && asl_auth_session_create(nxt.username, "admin", 7L * 86400L, tok) == 0) {
+                            snprintf(cookie_hdr, sizeof(cookie_hdr),
+                                     "Set-Cookie: asl_auth=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%ld\r\n",
+                                     tok, is_https ? "; Secure" : "", 7L * 86400L);
+                        }
+                        asl_access_log(client_ip, nxt.username, "admin", "AUTH_CONFIG",
+                                       nxt.enabled ? "Password protection enabled/updated" : "Password protection disabled (LAN)");
+                        snprintf(resp, sizeof(resp), "{\"ok\":true,\"enabled\":%s,\"token\":\"%s\"}",
+                                 nxt.enabled ? "true" : "false", tok);
+                        send_http_json_cookie(cfd, 200, "OK", resp, cookie_hdr);
+                    }
+                }
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/register_toggle") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            int allow = ac_cur.allow_register;
+            (void)asl_jbool(body, "allow_register", &allow);
+            ac_cur.allow_register = allow ? 1 : 0;
+            (void)asl_auth_save(&ac_cur);
+            asl_access_log(client_ip, req_user, "admin", "REG_POLICY", allow ? "Open registration enabled" : "Open registration disabled");
+            char resp[96];
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"allow_register\":%s}", ac_cur.allow_register ? "true" : "false");
+            send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/users") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            AslUser users[ASL_AUTH_MAX_USERS];
+            int ucnt = asl_users_load(users);
+            size_t cap = 256 + (size_t)ucnt * 256;
+            char* out = (char*)malloc(cap);
+            if (out) {
+                size_t pos = (size_t)snprintf(out, cap, "{\"ok\":true,\"allow_register\":%s,\"users\":[",
+                                              ac_cur.allow_register ? "true" : "false");
+                for (int i = 0; i < ucnt; ++i) {
+                    char eu[64], ecs[32], en[128];
+                    allstar_json_esc(users[i].username, eu, sizeof(eu));
+                    allstar_json_esc(users[i].callsign, ecs, sizeof(ecs));
+                    allstar_json_esc(users[i].note, en, sizeof(en));
+                    pos += (size_t)snprintf(out + pos, (pos < cap) ? (cap - pos) : 0,
+                                            "%s{\"username\":\"%s\",\"callsign\":\"%s\",\"role\":\"%s\",\"status\":\"%s\",\"note\":\"%s\",\"created\":%lld}",
+                                            i ? "," : "", eu, ecs, users[i].role, users[i].status, en, users[i].created);
+                }
+                snprintf(out + pos, (pos < cap) ? (cap - pos) : 0, "]}");
+                send_http_json(cfd, 200, "OK", out);
+                free(out);
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/users/review") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            char target[32] = "", action[24] = "", role_s[24] = "viewer";
+            (void)asl_jstr(body, "username", target, sizeof(target));
+            (void)asl_jstr(body, "action", action, sizeof(action));
+            (void)asl_jstr(body, "role", role_s, sizeof(role_s));
+            AslUser users[ASL_AUTH_MAX_USERS];
+            int ucnt = asl_users_load(users);
+            int idx = asl_users_find(users, ucnt, target);
+            if (idx < 0) {
+                send_http_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"User not found\"}");
+            } else if (strcasecmp(users[idx].username, ac_cur.username) == 0 &&
+                       (strcmp(action, "delete") == 0 || strcmp(action, "disable") == 0 || strcmp(action, "deny") == 0)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Cannot remove or disable the primary administrator\"}");
+            } else {
+                const char* safe_role = (strcmp(role_s, "admin") == 0) ? "admin"
+                                      : (strcmp(role_s, "operator") == 0) ? "operator" : "viewer";
+                char det[128] = "";
+                if (strcmp(action, "approve") == 0 || strcmp(action, "enable") == 0) {
+                    snprintf(users[idx].status, sizeof(users[idx].status), "active");
+                    snprintf(users[idx].role, sizeof(users[idx].role), "%s", safe_role);
+                    snprintf(det, sizeof(det), "Approved/enabled '%s' as %s", users[idx].username, safe_role);
+                } else if (strcmp(action, "role") == 0) {
+                    snprintf(users[idx].role, sizeof(users[idx].role), "%s", safe_role);
+                    asl_auth_session_revoke_user(users[idx].username);
+                    snprintf(det, sizeof(det), "Changed role of '%s' -> %s", users[idx].username, safe_role);
+                } else if (strcmp(action, "disable") == 0) {
+                    snprintf(users[idx].status, sizeof(users[idx].status), "disabled");
+                    asl_auth_session_revoke_user(users[idx].username);
+                    snprintf(det, sizeof(det), "Disabled account '%s'", users[idx].username);
+                } else if (strcmp(action, "deny") == 0 || strcmp(action, "delete") == 0) {
+                    snprintf(det, sizeof(det), "Removed account '%s'", users[idx].username);
+                    asl_auth_session_revoke_user(users[idx].username);
+                    for (int k = idx; k + 1 < ucnt; ++k) users[k] = users[k + 1];
+                    ucnt--;
+                }
+                (void)asl_users_save(users, ucnt);
+                asl_access_log(client_ip, req_user, "admin", "USER_REVIEW", det[0] ? det : action);
+                send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+            }
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/access_log") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            char* j = asl_access_log_read_json();
+            if (j) { send_http_json(cfd, 200, "OK", j); free(j); }
+            else send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"OOM\"}");
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/access_log/clear") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            (void)asl_access_log_clear(client_ip, req_user);
+            send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/https") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "{\"ok\":true,\"cert_present\":%s,\"force_https\":%s,\"https_port\":%d,\"is_https\":%s}",
+                     asl_https_cert_present() ? "true" : "false",
+                     hc.force_https ? "true" : "false",
+                     hc.https_port,
+                     is_https ? "true" : "false");
+            send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/https/cert") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            FILE* f = fopen(asl_https_cert_path(), "rb");
+            if (!f) {
+                send_http_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"No TLS certificate installed\"}");
+            } else {
+                char pem[16384];
+                size_t got = fread(pem, 1, sizeof(pem) - 1, f);
+                fclose(f);
+                char hdr[256];
+                int hl = snprintf(hdr, sizeof(hdr),
+                                  "HTTP/1.1 200 OK\r\nContent-Type: application/x-pem-file\r\n"
+                                  "Content-Disposition: attachment; filename=\"sdr-allstar.crt\"\r\n"
+                                  "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                                  got);
+                if (hl > 0) write_all_fd(cfd, hdr, (size_t)hl);
+                if (got > 0) write_all_fd(cfd, pem, got);
+            }
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/https") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            int regen = 0;
+            (void)asl_jbool(body, "regen_cert", &regen);
+            int want_force = hc.force_https;
+            if (asl_jbool(body, "force_https", &want_force) == 0) hc.force_https = want_force ? 1 : 0;
+            int want_port = hc.https_port;
+            if (asl_jint(body, "https_port", &want_port) == 0 && want_port >= 1 && want_port <= 65535) hc.https_port = want_port;
+
+            char* cert_pem = (char*)calloc(1, 16384);
+            char* key_pem  = (char*)calloc(1, 16384);
+            int has_cert = (cert_pem && asl_jstr_pem(body, "cert_pem", cert_pem, 16384) == 0 && cert_pem[0]);
+            int has_key  = (key_pem  && asl_jstr_pem(body, "key_pem",  key_pem,  16384) == 0 && key_pem[0]);
+            char err_msg[160] = "";
+
+            if (has_cert || has_key) {
+                if (!has_cert || !has_key || !strstr(cert_pem, "-----BEGIN CERTIFICATE-----") || !strstr(key_pem, "-----BEGIN ")) {
+                    snprintf(err_msg, sizeof(err_msg), "Both valid PEM certificate and PEM private key are required");
+                } else if (asl_atomic_write_file(asl_https_cert_path(), 0644, cert_pem, strlen(cert_pem)) != 0 ||
+                           asl_atomic_write_file(asl_https_key_path(), 0600, key_pem, strlen(key_pem)) != 0) {
+                    snprintf(err_msg, sizeof(err_msg), "Failed to store TLS certificate/key");
+                } else {
+                    asl_https_reload_tls();
+                    asl_access_log(client_ip, req_user, "admin", "HTTPS_CERT", "Installed custom PEM TLS certificate");
+                }
+            } else if (regen) {
+                char cn[64] = "";
+                (void)asl_jstr(body, "common_name", cn, sizeof(cn));
+                if (asl_https_regen_selfsigned(cn) != 0) {
+                    snprintf(err_msg, sizeof(err_msg), "Self-signed certificate generation failed (openssl unavailable?)");
+                } else {
+                    asl_access_log(client_ip, req_user, "admin", "HTTPS_CERT", "Regenerated self-signed TLS certificate");
+                }
+            }
+            free(cert_pem);
+            free(key_pem);
+
+            if (err_msg[0]) {
+                char e[200], resp[256];
+                allstar_json_esc(err_msg, e, sizeof(e));
+                snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
+                send_http_json(cfd, 400, "Bad Request", resp);
+            } else {
+                if (hc.force_https && !asl_https_cert_present()) hc.force_https = 0;
+                (void)asl_https_save(&hc);
+                asl_access_log(client_ip, req_user, "admin", "HTTPS_CONFIG",
+                               hc.force_https ? "Force HTTPS redirect enabled" : "Updated HTTPS settings");
+                char resp[256];
+                snprintf(resp, sizeof(resp),
+                         "{\"ok\":true,\"cert_present\":%s,\"force_https\":%s,\"https_port\":%d}",
+                         asl_https_cert_present() ? "true" : "false",
+                         hc.force_https ? "true" : "false", hc.https_port);
+                send_http_json(cfd, 200, "OK", resp);
+            }
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/status") == 0) {
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
@@ -1099,6 +1638,9 @@ static void handle_http_client(int cfd) {
             free(j);
         }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/config") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
         pthread_mutex_lock(&g_asl.lock);
         AllstarConfig next = g_asl.cfg;
         (void)asl_jdouble(body, "rx_freq_mhz", &next.rx_freq_mhz);
@@ -1196,6 +1738,7 @@ static void handle_http_client(int cfd) {
             g_asl.net.iax_last_reg_try = 0;
             g_asl.net.el_last_reg_try  = 0;
             (void)allstar_config_save(&g_asl.cfg);
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "RF_CONFIG", "Updated AllStar RF/node configuration");
             char* j = (char*)malloc(32768);
             if (j) {
                 allstar_config_to_safe_json(&g_asl.cfg, j, 32768);
@@ -1207,7 +1750,11 @@ static void handle_http_client(int cfd) {
                 send_http_json(cfd, 200, "OK", "{\"ok\":true}");
             }
         }
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/connect") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         char node[32] = "", network[16] = "allstar", mode[16] = "transceive", label[48] = "";
         (void)asl_jstr(body, "node", node, sizeof(node));
         (void)asl_jstr(body, "network", network, sizeof(network));
@@ -1221,6 +1768,7 @@ static void handle_http_client(int cfd) {
         if (rc == 0) {
             snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "%s %s node %s",
                      mon ? "Monitoring" : "Connected to", pn == PEER_NET_ECHOLINK ? "EchoLink" : "AllStar", node);
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "LINK_CONNECT", g_asl.status_msg);
         }
         pthread_mutex_unlock(&g_asl.lock);
         if (rc != 0) {
@@ -1232,24 +1780,38 @@ static void handle_http_client(int cfd) {
             char* j = (char*)malloc(16384);
             if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
         }
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/disconnect") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         char node[32] = "all";
         (void)asl_jstr(body, "node", node, sizeof(node));
         pthread_mutex_lock(&g_asl.lock);
         int rem = allstar_net_disconnect(&g_asl.net, node);
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Disconnected %d link(s)", rem);
+        asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "LINK_DROP", g_asl.status_msg);
         pthread_mutex_unlock(&g_asl.lock);
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/dtmf") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         char digits[32] = "";
         (void)asl_jstr(body, "digits", digits, sizeof(digits));
         pthread_mutex_lock(&g_asl.lock);
         allstar_exec_dtmf_locked(&g_asl, "web", digits);
+        asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "DTMF", digits);
         pthread_mutex_unlock(&g_asl.lock);
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/cw_id") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         pthread_mutex_lock(&g_asl.lock);
         uint32_t now_ms = asl_now_ms();
         int was_ptt = g_asl.fpga.ptt_state;
@@ -1261,9 +1823,14 @@ static void handle_http_client(int cfd) {
         g_asl.last_tx_audio_ms = now_ms;
         g_asl.tx_hold_until_ms = now_ms + lead_ms + 300U;
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Sent Hardware CW ID: %s", g_asl.cfg.cw_id_text);
+        asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "CW_ID", g_asl.cfg.cw_id_text);
         pthread_mutex_unlock(&g_asl.lock);
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/test_tone") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         pthread_mutex_lock(&g_asl.lock);
         uint32_t now_ms = asl_now_ms();
         int was_ptt = g_asl.fpga.ptt_state;
@@ -1277,7 +1844,11 @@ static void handle_http_client(int cfd) {
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Sent Courtesy Test Tone (%d Hz)", g_asl.cfg.courtesy_hz);
         pthread_mutex_unlock(&g_asl.lock);
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/test_carrier") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
         int want = -1;
         (void)asl_jbool(body, "active", &want);
         char err[128] = "";
@@ -1313,14 +1884,19 @@ static void handle_http_client(int cfd) {
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
             send_http_json(cfd, 400, "Bad Request", resp);
         } else {
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "TEST_CARRIER", want ? "Carrier keyed" : "Carrier unkeyed");
             char* j = (char*)malloc(16384);
             if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
+        }
         }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/wifi") == 0) {
         char j[512];
         build_wifi_json(j, sizeof(j));
         send_http_json(cfd, 200, "OK", j);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/wifi") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
         char ssid[64] = "", psk[96] = "", err[160] = "";
         (void)asl_jstr(body, "ssid", ssid, sizeof(ssid));
         (void)asl_jstr(body, "psk", psk, sizeof(psk));
@@ -1330,9 +1906,11 @@ static void handle_http_client(int cfd) {
             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
             send_http_json(cfd, 400, "Bad Request", resp);
         } else {
+            asl_access_log(client_ip, req_user, "admin", "WIFI_CONFIG", ssid);
             char j[512];
             build_wifi_json(j, sizeof(j));
             send_http_json(cfd, 200, "OK", j);
+        }
         }
     } else {
         send_http_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"Unknown AllStar endpoint\"}");
@@ -1345,19 +1923,21 @@ static void handle_http_client(int cfd) {
 int main(int argc, char** argv) {
     uint32_t fpga_base = 0x43C50000U;
     int http_port = 8089;
+    int tls_local_port = 0;
     char bind_ip[64] = "0.0.0.0";
     int force_sim = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "f:w:b:H:sh")) != -1) {
+    while ((opt = getopt(argc, argv, "f:w:T:b:H:sh")) != -1) {
         switch (opt) {
             case 'f': fpga_base = (uint32_t)strtoul(optarg, NULL, 0); break;
             case 'w': http_port = atoi(optarg); break;
+            case 'T': tls_local_port = atoi(optarg); break;
             case 'b': snprintf(bind_ip, sizeof(bind_ip), "%.63s", optarg); break;
             case 'H': snprintf(g_html_path, sizeof(g_html_path), "%.255s", optarg); break;
             case 's': force_sim = 1; break;
             default:
-                fprintf(stderr, "Usage: %s [-f 0x43C50000] [-b 0.0.0.0] [-w 8089] [-H /path/to/index.html] [-s (sim mode)]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-f 0x43C50000] [-b 0.0.0.0] [-w 8089] [-T 8091 (loopback TLS backend)] [-H /path/to/index.html] [-s (sim mode)]\n", argv[0]);
                 return 1;
         }
     }
@@ -1416,8 +1996,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    fprintf(stderr, "allstar_daemon: listening on http://%s:%d/ (%s, ui=%s)\n",
-            bind_ip, http_port, g_asl.fpga.sim_mode ? "sim mode" : "FPGA 0x43C50000",
+    int tfd = -1;
+    if (tls_local_port > 0 && tls_local_port <= 65535) {
+        tfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (tfd >= 0) {
+            setsockopt(tfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            struct sockaddr_in taddr;
+            memset(&taddr, 0, sizeof(taddr));
+            taddr.sin_family = AF_INET;
+            taddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            taddr.sin_port = htons((uint16_t)tls_local_port);
+            if (bind(tfd, (struct sockaddr*)&taddr, sizeof(taddr)) != 0 || listen(tfd, 16) != 0) {
+                fprintf(stderr, "allstar_daemon: warning: failed to bind TLS backend 127.0.0.1:%d (%s)\n",
+                        tls_local_port, strerror(errno));
+                close(tfd);
+                tfd = -1;
+            }
+        }
+    }
+
+    fprintf(stderr, "allstar_daemon: listening on http://%s:%d/ (tls-backend=%d, %s, ui=%s)\n",
+            bind_ip, http_port, (tfd >= 0) ? tls_local_port : 0,
+            g_asl.fpga.sim_mode ? "sim mode" : "FPGA 0x43C50000",
             g_html_path[0] ? g_html_path : "none");
 
     while (!g_stop) {
@@ -1425,12 +2025,36 @@ int main(int argc, char** argv) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(sfd, &rfds);
-        if (select(sfd + 1, &rfds, NULL, NULL, &tv) > 0) {
-            int cfd = accept(sfd, NULL, NULL);
-            if (cfd >= 0) handle_http_client(cfd);
+        int maxfd = sfd;
+        if (tfd >= 0) {
+            FD_SET(tfd, &rfds);
+            if (tfd > maxfd) maxfd = tfd;
+        }
+        if (select(maxfd + 1, &rfds, NULL, NULL, &tv) > 0) {
+            if (FD_ISSET(sfd, &rfds)) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+                int cfd = accept(sfd, (struct sockaddr*)&peer, &plen);
+                if (cfd >= 0) {
+                    char pip[48] = "127.0.0.1";
+                    inet_ntop(AF_INET, &peer.sin_addr, pip, sizeof(pip));
+                    handle_http_client(cfd, pip, 0);
+                }
+            }
+            if (tfd >= 0 && FD_ISSET(tfd, &rfds)) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+                int cfd = accept(tfd, (struct sockaddr*)&peer, &plen);
+                if (cfd >= 0) {
+                    char pip[48] = "127.0.0.1";
+                    inet_ntop(AF_INET, &peer.sin_addr, pip, sizeof(pip));
+                    handle_http_client(cfd, pip, 1);
+                }
+            }
         }
     }
 
+    if (tfd >= 0) close(tfd);
     close(sfd);
     pthread_join(dsp_tid, NULL);
     allstar_net_disconnect(&g_asl.net, "all");
