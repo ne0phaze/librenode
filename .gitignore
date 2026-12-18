@@ -1,0 +1,12 @@
+build/
+dist/
+sim/allstar_daemon
+sim/test_allstar_codecs
+sw/allstar_daemon_arm
+web/node_modules/
+*.o
+*.log
+*.wav
+*.bin.tmp
+__pycache__/
+.DS_Store

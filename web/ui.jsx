@@ -1,0 +1,41 @@
+// ============================================================================
+// ui.jsx — Minimal Shared UI Primitives for SDR-AllStar
+// ============================================================================
+function Card({ title, sub, right, children, className = "", style }) {
+  return (
+    <section className={`card ${className}`} style={style}>
+      {(title || right) && (
+        <header className="card-head">
+          <div className="card-titles">
+            {title && <h2>{title}</h2>}
+            {sub && <span className="card-sub">{sub}</span>}
+          </div>
+          {right}
+        </header>
+      )}
+      <div className="card-body">{children}</div>
+    </section>
+  );
+}
+
+function Pill({ tone = "muted", dot = false, children, title }) {
+  const cls = tone === "muted" ? "neutral" : tone;
+  return (
+    <span className={`pill pill-${cls}`} title={title}>
+      {dot && <span className="pill-dot" />}
+      {children}
+    </span>
+  );
+}
+
+function Field({ label, hint, children }) {
+  return (
+    <div className="field">
+      {label && <label className="field-label">{label}</label>}
+      {children}
+      {hint && <span className="field-hint">{hint}</span>}
+    </div>
+  );
+}
+
+Object.assign(window, { Card, Pill, Field });

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & verification toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            verilator build-essential gcc-arm-linux-gnueabihf curl nodejs npm
+
+      - name: Install esbuild for web bundle
+        run: npm install --prefix web esbuild
+
+      - name: Run full RTL, 7-codec, host/ARM build & HTTP verification
+        run: |
+          make verify
+          make arm
+          make release
