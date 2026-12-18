@@ -30,8 +30,10 @@ def build_board(board, bitstream_rel, out_dir, version):
     html_path = os.path.join(ROOT, "web", "index.html")
     init_path = os.path.join(ROOT, "scripts", "S99allstar")
     inst_path = os.path.join(ROOT, "scripts", "install.sh")
+    lic_path  = os.path.join(ROOT, "LICENSE")
+    cred_path = os.path.join(ROOT, "CREDITS.md")
 
-    for p in (bs_path, daemon_path, html_path, init_path, inst_path):
+    for p in (bs_path, daemon_path, html_path, init_path, inst_path, lic_path, cred_path):
         if not os.path.exists(p):
             raise SystemExit(f"Missing required release asset: {p}")
 
@@ -44,6 +46,8 @@ def build_board(board, bitstream_rel, out_dir, version):
         z.write(html_path,   "index.html")
         z.write(init_path,   "S99allstar")
         z.write(inst_path,   "install.sh")
+        z.write(lic_path,    "LICENSE")
+        z.write(cred_path,   "CREDITS.md")
     print(f"[release] {zip_name} ({os.path.getsize(zip_path) // 1024} KB) sha256={sha256_file(zip_path)[:16]}...")
     return zip_path
 

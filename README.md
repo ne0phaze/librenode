@@ -123,6 +123,5 @@ scripts/     Bitstream builder, on-device installer, SysV init script, release p
 
 ## Credits & License
 
-- FPGA carrier HDL & Zynq-7020 board support build on the open-source [Analog Devices HDL](https://github.com/analogdevicesinc/hdl) and [maia-sdr](https://github.com/F5OEO/maia-sdr) ecosystems.
-- GSM 06.10 codec uses vendored TU Berlin `libgsm 1.0.22` (`sw/third_party/gsm`, permissive license — see `sw/third_party/gsm/COPYRIGHT`).
-- Released under the **GNU General Public License v3.0** (`LICENSE`).
+- Full upstream attributions, vendored third-party copyrights (`libgsm 1.0.22`, `React 18.3.1`, ADI HDL, Maia SDR, Tezuka Firmware), and GPLv3 corresponding source details are documented in [`CREDITS.md`](CREDITS.md).
+- Released under the **GNU General Public License v3.0** ([`LICENSE`](LICENSE)).
