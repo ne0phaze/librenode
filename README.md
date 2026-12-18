@@ -48,20 +48,17 @@ Both outbound and inbound IAX2 links negotiate the highest-quality shared codec 
 
 ---
 
-## Quick Start (Prebuilt Release)
+## Quick Start (Bootable MicroSD Card Image)
 
-1. Download the release archive for your board (`sdr-allstar-<board>-<version>.zip`) from **Releases**.
-2. Extract it onto your SDR board and run the installer:
-   ```sh
-   sh install.sh
-   ```
-   This installs:
-   - `/boot/system_top.bin` (AllStar Low-IF FPGA bitstream)
-   - `/boot/allstar/allstar_daemon` + `/usr/bin/allstar_daemon`
-   - `/boot/allstar/index.html` + `/usr/share/sdr-allstar/index.html`
-   - `/etc/init.d/S99allstar` (starts automatically on boot)
-3. Open `http://<board-ip>:8089/` from any desktop or smartphone browser.
-4. Configure your **AllStar Node #**, callsign, and password under **AllStar & EchoLink**, set your local simplex/duplex channel under **RF & Audio**, and connect!
+1. Download the release archive for your board from **Releases**:
+   - `sdr-allstar-libre-v1.0.0.zip` (LibreSDR Zynq-7020)
+   - `sdr-allstar-plutoskyr2-v1.0.0.zip` (PlutoSky R2 Zynq-7020)
+2. Format a microSD card as **FAT32** and copy **all files and folders inside `sdimg/`** directly to the root of the microSD card (`BOOT.bin`, `uImage`, `devicetree.dtb`, `uEnv.txt`, `system_top.bin`, `uramdisk.image.xz`, `allstar/`).
+3. Insert the microSD card into your SDR board and power on.
+4. Open **`http://<board-ip>/`** (port 80, or `:8089` / `https://<board-ip>/`) from any desktop or smartphone browser.
+5. Configure your **AllStar Node #**, callsign, and password under **AllStar & EchoLink**, set your local simplex/duplex channel under **RF & Audio**, and connect!
+
+*(Settings and encrypted credentials persist automatically in `/boot/allstar/` on the microSD card.)*
 
 ---
 
