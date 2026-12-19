@@ -54,7 +54,32 @@ ensure_dns() {
 }
 
 ensure_ntp() {
-    if [ ! -f /etc/chrony.conf ] || ! grep -q "^pool pool.ntp.org" /etc/chrony.conf 2>/dev/null || grep -q "fr.pool.ntp.org" /etc/chrony.conf 2>/dev/null; then
+    NTP_FILE="$CFG_DIR/ntp_servers.txt"
+    if [ -s "$NTP_FILE" ]; then
+        TMP_CHR=/tmp/librenode_chrony.conf
+        echo "# LibreNode NTP Configuration (from $NTP_FILE)" > "$TMP_CHR"
+        ADDED=0
+        while IFS= read -r h; do
+            h="$(echo "$h" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -z "$h" ] && continue
+            case "$h" in
+                *[!A-Za-z0-9.:-]*) continue ;;
+                *pool.*) echo "pool $h iburst maxsources 4" >> "$TMP_CHR"; ADDED=$((ADDED + 1)) ;;
+                *)       echo "server $h iburst" >> "$TMP_CHR"; ADDED=$((ADDED + 1)) ;;
+            esac
+        done < "$NTP_FILE"
+        if [ "$ADDED" -gt 0 ]; then
+            cat >> "$TMP_CHR" << 'EOF'
+
+refclock SHM 0 refid NMEA offset 0.000 precision 1e-3 poll 3
+makestep 1 -1
+rtcsync
+allow
+EOF
+            cat "$TMP_CHR" > /etc/chrony.conf 2>/dev/null || true
+        fi
+        rm -f "$TMP_CHR"
+    elif [ ! -f /etc/chrony.conf ] || ! grep -q "^pool pool.ntp.org" /etc/chrony.conf 2>/dev/null || grep -q "fr.pool.ntp.org" /etc/chrony.conf 2>/dev/null; then
         cat > /etc/chrony.conf << 'EOF'
 pool pool.ntp.org iburst maxsources 4
 

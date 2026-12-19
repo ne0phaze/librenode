@@ -1681,6 +1681,78 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                 send_http_json(cfd, 200, "OK", resp);
             }
         }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/ntp") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            AslNtpConfig nc;
+            asl_ntp_load(&nc);
+            int synced = 0, stratum = 0;
+            char ref_src[64] = "", ref_esc[128] = "";
+            asl_ntp_read_status(g_asl.fpga.sim_mode, &synced, &stratum, ref_src, sizeof(ref_src));
+            allstar_json_esc(ref_src, ref_esc, sizeof(ref_esc));
+            time_t now_t = time(NULL);
+            struct tm gtm;
+            gmtime_r(&now_t, &gtm);
+            char utc_s[48];
+            strftime(utc_s, sizeof(utc_s), "%Y-%m-%d %H:%M:%S UTC", &gtm);
+            char resp[2048];
+            size_t pos = (size_t)snprintf(resp, sizeof(resp),
+                                          "{\"ok\":true,\"synced\":%s,\"stratum\":%d,\"ref_source\":\"%s\","
+                                          "\"utc_time\":\"%s\",\"epoch\":%lld,\"servers\":[",
+                                          synced ? "true" : "false", stratum, ref_esc,
+                                          utc_s, (long long)now_t);
+            for (int i = 0; i < nc.count; ++i) {
+                char se[192];
+                allstar_json_esc(nc.servers[i], se, sizeof(se));
+                int n = snprintf(resp + pos, sizeof(resp) - pos, "%s\"%s\"", i ? "," : "", se);
+                if (n > 0 && pos + (size_t)n < sizeof(resp) - 4) pos += (size_t)n;
+            }
+            snprintf(resp + pos, sizeof(resp) - pos, "]}");
+            send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/ntp") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            int sync_only = 0;
+            (void)asl_jbool(body, "sync_now", &sync_only);
+            char raw_srv[1536] = "";
+            int has_srv = (asl_jstr_pem(body, "servers", raw_srv, sizeof(raw_srv)) == 0);
+            AslNtpConfig nc;
+            char err_msg[160] = "";
+            if (has_srv) {
+                if (asl_ntp_parse_list(raw_srv, &nc, err_msg, sizeof(err_msg)) != 0) {
+                    char e[200], resp[256];
+                    allstar_json_esc(err_msg, e, sizeof(e));
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", e);
+                    send_http_json(cfd, 400, "Bad Request", resp);
+                } else if (asl_ntp_save(&nc) != 0) {
+                    send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed to save NTP server list\"}");
+                } else {
+                    asl_ntp_apply_chrony(&nc, g_asl.fpga.sim_mode);
+                    char det[128];
+                    snprintf(det, sizeof(det), "Updated NTP servers (%d): %.80s", nc.count, nc.servers[0]);
+                    asl_access_log(client_ip, req_user, "admin", "NTP_CONFIG", det);
+                    char resp[2048];
+                    size_t pos = (size_t)snprintf(resp, sizeof(resp), "{\"ok\":true,\"servers\":[");
+                    for (int i = 0; i < nc.count; ++i) {
+                        char se[192];
+                        allstar_json_esc(nc.servers[i], se, sizeof(se));
+                        int n = snprintf(resp + pos, sizeof(resp) - pos, "%s\"%s\"", i ? "," : "", se);
+                        if (n > 0 && pos + (size_t)n < sizeof(resp) - 4) pos += (size_t)n;
+                    }
+                    snprintf(resp + pos, sizeof(resp) - pos, "]}");
+                    send_http_json(cfd, 200, "OK", resp);
+                }
+            } else if (sync_only) {
+                asl_ntp_sync_now(g_asl.fpga.sim_mode);
+                asl_access_log(client_ip, req_user, "admin", "NTP_SYNC", "Triggered manual NTP clock sync");
+                send_http_json(cfd, 200, "OK", "{\"ok\":true}");
+            } else {
+                send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing servers or sync_now field\"}");
+            }
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/status") == 0) {
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }

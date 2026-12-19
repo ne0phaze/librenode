@@ -86,8 +86,14 @@ verify-http: sim/librenode_daemon web/index.html
 	grep -qi 'Set-Cookie: librenode_auth=.*HttpOnly.*Secure' "$$LOGIN_HDR"; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/status | grep -q '"ok":true'; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/https | grep -q '"ok":true'; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/ntp | grep -q '"pool.ntp.org"'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"servers":"198.51.100.10\ntime.cloudflare.com"}' \
+		http://127.0.0.1:18091/api/admin/ntp | grep -q '"time.cloudflare.com"'; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d '{"servers":"pool.ntp.org;id"}' http://127.0.0.1:18091/api/admin/ntp)" = "400"; \
 	LOGJ=$$(curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/access_log); \
 	echo "$$LOGJ" | grep -q '"LOGIN_OK"'; \
+	echo "$$LOGJ" | grep -q '"NTP_CONFIG"'; \
 	echo "$$LOGJ" | grep -q '"REMOTE_LOCKED"'; \
 	echo "$$LOGJ" | grep -q '"CSRF_BLOCKED"'; \
 	echo "PASS: LibreNode HTTP Web UI, Auth/RBAC, CSRF, Remote Lockout, HTTPS & Audit Log smoke test passed."

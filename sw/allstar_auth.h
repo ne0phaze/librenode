@@ -115,6 +115,12 @@ static inline const char* asl_https_key_path(void) {
     return buf;
 }
 
+static inline const char* asl_ntp_cfg_file_path(void) {
+    static char buf[280];
+    snprintf(buf, sizeof(buf), "%s/ntp_servers.txt", asl_auth_base_dir());
+    return buf;
+}
+
 // Power-loss-safe atomic file writer (temp file + fsync + atomic rename + dir fsync).
 // Refuses to write under /boot/ unless /boot is an actual mounted SD partition (st_dev != /).
 ASL_AUTH_FN int asl_boot_sd_mounted(void) {
@@ -1230,6 +1236,171 @@ ASL_AUTH_FN int asl_https_regen_selfsigned(const char* cn) {
         return 0;
     }
     return -1;
+}
+
+// ---- NTP Server Configuration (/boot/librenode/ntp_servers.txt & chrony) ---
+#define ASL_NTP_MAX_SERVERS 8
+
+typedef struct {
+    char servers[ASL_NTP_MAX_SERVERS][128];
+    int  count;
+} AslNtpConfig;
+
+ASL_AUTH_FN int asl_ntp_valid_host(const char* s) {
+    if (!s || !s[0]) return 0;
+    size_t len = strlen(s);
+    if (len < 2 || len > 127) return 0;
+    if (s[0] == '-' || s[0] == '.' || s[len - 1] == '-' || s[len - 1] == '.') return 0;
+    int has_alnum = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalnum(c)) { has_alnum = 1; continue; }
+        if (c == '.' || c == '-' || c == ':') {
+            if (c == '.' && i > 0 && s[i - 1] == '.') return 0;
+            continue;
+        }
+        return 0;
+    }
+    return has_alnum;
+}
+
+ASL_AUTH_FN int asl_ntp_parse_list(const char* text, AslNtpConfig* out, char* err, size_t err_sz) {
+    memset(out, 0, sizeof(*out));
+    if (text && text[0]) {
+        const char* p = text;
+        while (*p) {
+            while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+            if (!*p) break;
+            const char* start = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') p++;
+            size_t len = (size_t)(p - start);
+            char tok[128];
+            if (len >= sizeof(tok)) {
+                if (err) snprintf(err, err_sz, "NTP server entry too long (max 127 chars)");
+                return -1;
+            }
+            memcpy(tok, start, len);
+            tok[len] = '\0';
+            if (!asl_ntp_valid_host(tok)) {
+                if (err) snprintf(err, err_sz, "Invalid NTP server IP or hostname: '%.48s'", tok);
+                return -1;
+            }
+            int dup = 0;
+            for (int i = 0; i < out->count; ++i) {
+                if (strcasecmp(out->servers[i], tok) == 0) { dup = 1; break; }
+            }
+            if (!dup && out->count < ASL_NTP_MAX_SERVERS) {
+                snprintf(out->servers[out->count++], sizeof(out->servers[0]), "%s", tok);
+            }
+        }
+    }
+    if (out->count == 0) {
+        snprintf(out->servers[0], sizeof(out->servers[0]), "pool.ntp.org");
+        out->count = 1;
+    }
+    return 0;
+}
+
+ASL_AUTH_FN void asl_ntp_load(AslNtpConfig* cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    FILE* f = fopen(asl_ntp_cfg_file_path(), "r");
+    if (f) {
+        char buf[1536] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        (void)asl_ntp_parse_list(buf, cfg, NULL, 0);
+    }
+    if (cfg->count == 0) {
+        snprintf(cfg->servers[0], sizeof(cfg->servers[0]), "pool.ntp.org");
+        cfg->count = 1;
+    }
+}
+
+ASL_AUTH_FN int asl_ntp_save(const AslNtpConfig* cfg) {
+    if (!cfg || cfg->count <= 0) return -1;
+    char buf[1536];
+    size_t pos = 0;
+    for (int i = 0; i < cfg->count && i < ASL_NTP_MAX_SERVERS; ++i) {
+        if (!asl_ntp_valid_host(cfg->servers[i])) continue;
+        int n = snprintf(buf + pos, sizeof(buf) - pos, "%s\n", cfg->servers[i]);
+        if (n > 0 && pos + (size_t)n < sizeof(buf)) pos += (size_t)n;
+    }
+    if (pos == 0) return -1;
+    return asl_atomic_write_file(asl_ntp_cfg_file_path(), 0644, buf, pos);
+}
+
+ASL_AUTH_FN void asl_ntp_apply_chrony(const AslNtpConfig* cfg, int sim_mode) {
+    if (sim_mode || !cfg || cfg->count <= 0) return;
+    char conf[2048];
+    size_t pos = 0;
+    int n = snprintf(conf + pos, sizeof(conf) - pos,
+                     "# LibreNode NTP Configuration (managed by Web UI / boot script)\n");
+    if (n > 0) pos += (size_t)n;
+    for (int i = 0; i < cfg->count && i < ASL_NTP_MAX_SERVERS; ++i) {
+        const char* h = cfg->servers[i];
+        if (!asl_ntp_valid_host(h)) continue;
+        int is_pool = (strstr(h, "pool.") != NULL);
+        n = snprintf(conf + pos, sizeof(conf) - pos,
+                     is_pool ? "pool %s iburst maxsources 4\n" : "server %s iburst\n", h);
+        if (n > 0 && pos + (size_t)n < sizeof(conf)) pos += (size_t)n;
+    }
+    n = snprintf(conf + pos, sizeof(conf) - pos,
+                 "\nrefclock SHM 0 refid NMEA offset 0.000 precision 1e-3 poll 3\n"
+                 "makestep 1 -1\n"
+                 "rtcsync\n"
+                 "allow\n");
+    if (n > 0 && pos + (size_t)n < sizeof(conf)) pos += (size_t)n;
+    if (asl_atomic_write_file("/etc/chrony.conf", 0644, conf, pos) == 0) {
+        if (system("(/etc/init.d/S49chronyd restart >/dev/null 2>&1 || true; "
+                   "chronyc -a online >/dev/null 2>&1 || true; "
+                   "chronyc -a burst 4/4 >/dev/null 2>&1 || true; "
+                   "chronyc -a makestep >/dev/null 2>&1 || true) &") < 0) {}
+    }
+}
+
+ASL_AUTH_FN void asl_ntp_sync_now(int sim_mode) {
+    if (sim_mode) return;
+    if (system("(chronyc -a online >/dev/null 2>&1 || true; "
+               "chronyc -a burst 4/4 >/dev/null 2>&1 || true; "
+               "sleep 2; chronyc -a makestep >/dev/null 2>&1 || true) &") < 0) {}
+}
+
+ASL_AUTH_FN void asl_ntp_read_status(int sim_mode, int* out_synced, int* out_stratum,
+                                     char* out_ref, size_t ref_sz) {
+    if (out_synced)  *out_synced  = 0;
+    if (out_stratum) *out_stratum = 0;
+    if (out_ref && ref_sz > 0) out_ref[0] = '\0';
+    if (sim_mode) {
+        if (out_synced)  *out_synced  = (time(NULL) > 1700000000L) ? 1 : 0;
+        if (out_stratum) *out_stratum = 3;
+        if (out_ref)     snprintf(out_ref, ref_sz, "sim-clock");
+        return;
+    }
+    FILE* fp = popen("chronyc tracking 2>/dev/null", "r");
+    if (!fp) return;
+    char line[256];
+    int leap_ok = 0, stratum = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "Reference ID", 12) == 0) {
+            const char* lp = strchr(line, '(');
+            const char* rp = lp ? strchr(lp + 1, ')') : NULL;
+            if (lp && rp && rp > lp + 1 && out_ref && ref_sz > 1) {
+                size_t l = (size_t)(rp - (lp + 1));
+                if (l >= ref_sz) l = ref_sz - 1;
+                memcpy(out_ref, lp + 1, l);
+                out_ref[l] = '\0';
+            }
+        } else if (strncmp(line, "Stratum", 7) == 0) {
+            const char* col = strchr(line, ':');
+            if (col) stratum = atoi(col + 1);
+        } else if (strncmp(line, "Leap status", 11) == 0) {
+            if (strstr(line, "Normal")) leap_ok = 1;
+        }
+    }
+    pclose(fp);
+    if (out_stratum) *out_stratum = stratum;
+    if (out_synced)  *out_synced  = (leap_ok && stratum > 0 && stratum < 16) ? 1 : 0;
 }
 
 // ---- Ring-Capped Access Log (/boot/librenode/access.log, mode 0600) -----------

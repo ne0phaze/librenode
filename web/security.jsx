@@ -176,6 +176,8 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
   const [allowReg, setAllowReg] = useSecS(!!auth.allowRegister);
   const [approveRoles, setApproveRoles] = useSecS({});
   const [httpsCfg, setHttpsCfg] = useSecS({ cert_present: !!auth.httpsCert, force_https: !!auth.forceHttps, https_port: auth.httpsPort || 443, is_https: !!auth.isHttps });
+  const [ntpCfg, setNtpCfg] = useSecS({ synced: false, stratum: 0, ref_source: "", utc_time: "", servers: ["pool.ntp.org"] });
+  const [ntpText, setNtpText] = useSecS("pool.ntp.org");
   const [showCustomCert, setShowCustomCert] = useSecS(false);
   const [certPem, setCertPem] = useSecS("");
   const [keyPem, setKeyPem] = useSecS("");
@@ -194,6 +196,10 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
     fetch("/api/admin/https", { cache: "no-store", credentials: "same-origin", headers: secHeaders(false) })
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => { if (j && j.ok) setHttpsCfg(j); })
+      .catch(() => {});
+    fetch("/api/admin/ntp", { cache: "no-store", credentials: "same-origin", headers: secHeaders(false) })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (j && j.ok) { setNtpCfg(j); setNtpText((j.servers || ["pool.ntp.org"]).join("\n")); } })
       .catch(() => {});
     fetch("/api/admin/access_log", { cache: "no-store", credentials: "same-origin", headers: secHeaders(false) })
       .then((r) => (r.ok ? r.json() : null))
@@ -268,6 +274,23 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
         setMsg(okText || "HTTPS settings saved.");
         loadAdminData();
       } else setErr(j.error || "HTTPS update failed");
+    } catch (e) { setErr("Request failed"); }
+    finally { setBusy(false); }
+  };
+
+  const updateNtp = async (payload, okText) => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const r = await fetch("/api/admin/ntp", {
+        method: "POST", credentials: "same-origin", headers: secHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        if (j.servers) setNtpText(j.servers.join("\n"));
+        setMsg(okText || "NTP servers saved and applied.");
+        setTimeout(() => loadAdminData(), 1500);
+      } else setErr(j.error || "NTP update failed");
     } catch (e) { setErr("Request failed"); }
     finally { setBusy(false); }
   };
@@ -393,6 +416,40 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
               <input type="checkbox" checked={allowReg} disabled={busy} onChange={(e) => toggleRegister(e.target.checked)} />
               Allow new operators to submit account requests (requires admin approval)
             </label>
+          </div>
+        </Card>
+
+        {/* System Time & NTP Servers */}
+        <Card
+          title="System Time &amp; NTP Servers"
+          sub="Keeps audit logs, HTTPS certificates, and session expiry accurate (DHCP DNS + Quad9/Cloudflare fallback)"
+          className="span-12"
+          right={<Pill tone={ntpCfg.synced ? "ok" : "warn"} dot>{ntpCfg.synced ? `SYNCED (STRATUM ${ntpCfg.stratum})` : "SYNCING"}</Pill>}
+        >
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+            <Pill tone="muted" dot>UTC: {ntpCfg.utc_time || "—"}</Pill>
+            {ntpCfg.ref_source && <Pill tone="ok" dot>Source: {ntpCfg.ref_source}</Pill>}
+          </div>
+          <Field label="NTP Server IPs or Hostnames (one per line or comma-separated, max 8)" hint="Supports pool hostnames (e.g. pool.ntp.org), public NTP servers, or local LAN NTP IPs">
+            <textarea
+              className="inp mono"
+              rows={3}
+              value={ntpText}
+              onChange={(e) => setNtpText(e.target.value)}
+              placeholder={"pool.ntp.org\ntime.cloudflare.com"}
+              disabled={busy}
+            />
+          </Field>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+            <button type="button" className="btn primary sm" disabled={busy} onClick={() => updateNtp({ servers: ntpText }, "NTP servers saved and chrony reloaded.")}>
+              Save &amp; Apply NTP
+            </button>
+            <button type="button" className="btn ghost sm" disabled={busy} onClick={() => updateNtp({ sync_now: true }, "Triggered immediate NTP clock sync.")}>
+              Sync Now
+            </button>
+            <button type="button" className="btn ghost sm" disabled={busy} onClick={() => updateNtp({ servers: "pool.ntp.org" }, "Reset NTP server to pool.ntp.org.")}>
+              Reset to pool.ntp.org
+            </button>
           </div>
         </Card>
 
