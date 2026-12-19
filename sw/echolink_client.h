@@ -623,7 +623,7 @@ static void el_dns_batch_resolve(ElProxyInfo* list, const int* pick, int npick) 
     }
     if (!need) return;
 
-    // Gather up to 2 DNS servers (default gateway + /etc/resolv.conf + 1.1.1.1 fallback)
+    // Gather up to 3 DNS servers (default gateway + /etc/resolv.conf + Quad9 9.9.9.9 / Cloudflare 1.1.1.1 fallback)
     char ns_list[3][40];
     int n_ns = 0;
     char gw_ip[32] = "";
@@ -642,8 +642,12 @@ static void el_dns_batch_resolve(ElProxyInfo* list, const int* pick, int npick) 
         }
         fclose(f);
     }
-    if (n_ns == 0) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "1.1.1.1");
-    if (n_ns < 2 && strcmp(ns_list[0], "1.1.1.1") != 0) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "1.1.1.1");
+    const char* pub_ns[2] = { "9.9.9.9", "1.1.1.1" };
+    for (int p = 0; p < 2 && n_ns < 3; ++p) {
+        int dup = 0;
+        for (int j = 0; j < n_ns; ++j) if (strcmp(ns_list[j], pub_ns[p]) == 0) dup = 1;
+        if (!dup) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "%s", pub_ns[p]);
+    }
 
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return;

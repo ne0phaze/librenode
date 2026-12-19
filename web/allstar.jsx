@@ -21,14 +21,13 @@ const ALLSTAR_DCS_CODES = [
   654, 662, 664, 703, 712, 723, 731, 732, 734, 743, 754
 ];
 
-// Official WWARA (Western Washington Amateur Relay Association) Shared Non-Protected (SNP)
-// pairs (2m & 1.25m) and uncoordinated 70cm low-power hotspot allocations (20-50 mW;
-// calling & general voice simplex channels intentionally omitted).
-const ALLSTAR_WWARA_2M_SNP = [
-  { label: "2m SNP", rx: 144.690, tx: 145.290, desc: "144.690 / 145.290" },
+// Common amateur hotspot & shared non-protected (SNP) frequency allocations
+// (2m, 1.25m & 70cm; calling channels intentionally omitted).
+const ALLSTAR_2M_DUPLEX = [
+  { label: "2m Pair", rx: 144.690, tx: 145.290, desc: "144.690 / 145.290" },
 ];
 
-const ALLSTAR_WWARA_2M_SIMPLEX = [
+const ALLSTAR_2M_SIMPLEX = [
   { label: "146.540", rx: 146.540, tx: 146.540 },
   { label: "146.560", rx: 146.560, tx: 146.560 },
   { label: "146.580", rx: 146.580, tx: 146.580 },
@@ -39,20 +38,20 @@ const ALLSTAR_WWARA_2M_SIMPLEX = [
   { label: "147.600", rx: 147.600, tx: 147.600 },
 ];
 
-const ALLSTAR_WWARA_125M_SNP = [
-  { label: "1.25m SNP 1", rx: 222.400, tx: 224.000, desc: "222.400 / 224.000" },
-  { label: "1.25m SNP 2", rx: 223.120, tx: 224.720, desc: "223.120 / 224.720" },
-  { label: "1.25m SNP 3", rx: 223.240, tx: 224.840, desc: "223.240 / 224.840" },
+const ALLSTAR_125M_DUPLEX = [
+  { label: "1.25m Pair 1", rx: 222.400, tx: 224.000, desc: "222.400 / 224.000" },
+  { label: "1.25m Pair 2", rx: 223.120, tx: 224.720, desc: "223.120 / 224.720" },
+  { label: "1.25m Pair 3", rx: 223.240, tx: 224.840, desc: "223.240 / 224.840" },
 ];
 
-const ALLSTAR_WWARA_SIMPLEX = [
+const ALLSTAR_70CM_SIMPLEX = [
   { label: "430.4125", rx: 430.4125, tx: 430.4125 },
   { label: "430.4250", rx: 430.4250, tx: 430.4250 },
   { label: "439.4125", rx: 439.4125, tx: 439.4125 },
   { label: "439.4250", rx: 439.4250, tx: 439.4250 },
 ];
 
-const ALLSTAR_WWARA_DUPLEX = [
+const ALLSTAR_70CM_DUPLEX = [
   { label: "Pair 1", rx: 430.4375, tx: 439.4375, desc: "430.4375 / 439.4375" },
   { label: "Pair 2", rx: 430.4500, tx: 439.4500, desc: "430.4500 / 439.4500" },
   { label: "Pair 3", rx: 430.4625, tx: 439.4625, desc: "430.4625 / 439.4625" },
@@ -93,13 +92,14 @@ function codecPillTone(codec) {
   return "muted";
 }
 
-function fmtCodecBadge(codec, kbps) {
-  if (!codec || codec === "IDLE") return "Codec: Idle";
-  if (codec === "CONNECTING") return "Connecting...";
-  if (codec === "DETECTING") return "Detecting codec...";
-  if (codec === "UNDETECTED") return "No Codec Detected";
-  if (codec === "UNSUPPORTED") return "Unsupported Codec";
-  return kbps > 0 ? `${codec} · ${kbps}k` : codec;
+function fmtCodecBadge(codec) {
+  if (!codec || codec === "IDLE") return "Idle";
+  if (codec === "CONNECTING") return "Connecting";
+  if (codec === "DETECTING") return "Detecting";
+  if (codec === "UNDETECTED") return "No Codec";
+  if (codec === "UNSUPPORTED") return "Unsupported";
+  if (codec === "G726" || codec === "G726-AAL2") return "G.726";
+  return codec;
 }
 
 function fmtElapsed(sec) {
@@ -289,12 +289,12 @@ function AllstarNodePage({ isAdmin, canOperate }) {
           className="span-12"
           right={
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-              <Pill tone={status && status.ptt_active ? "bad" : (status && status.cor_active ? "ok" : "muted")} dot>
+              <Pill tone={status && status.ptt_active ? "bad" : (status && status.cor_active ? "ok" : "muted")} dot style={{ minWidth: 124, justifyContent: "center" }}>
                 {status && status.ptt_active ? "TX ON AIR" : (status && status.cor_active ? "RX COR ACTIVE" : "STANDBY")}
               </Pill>
               {status && status.active_codec && status.active_codec !== "IDLE" && (
-                <Pill tone={codecPillTone(status.active_codec)} dot>
-                  Audio: {fmtCodecBadge(status.active_codec, status.active_codec_kbps)}
+                <Pill tone={codecPillTone(status.active_codec)} dot title={status.active_codec_kbps ? `${status.active_codec} (${status.active_codec_kbps} kbps)` : status.active_codec}>
+                  Codec: {fmtCodecBadge(status.active_codec)}
                 </Pill>
               )}
               {status && status.tx_inhibit && <Pill tone="warn" dot>TX INHIBITED</Pill>}
@@ -357,14 +357,42 @@ function AllstarNodePage({ isAdmin, canOperate }) {
             <div style={{ padding: 12, borderRadius: 10, background: "var(--surface-2, rgba(255,255,255,0.03))", border: "1px solid var(--border)" }}>
               <div style={{ fontSize: "0.78rem", marginBottom: 6 }} className="dim">Network Registration</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-start" }}>
-                <span className={`pill pill-wrap pill-${status && status.allstar_registered ? "ok" : (status && status.allstar_enabled ? "warn" : "neutral")}`}>
-                  <span className="pill-dot" />
-                  AllStar {status && status.allstar_node ? `#${status.allstar_node}` : "(Unset)"}: {status ? status.allstar_reg_status : "—"}
-                </span>
-                <span className={`pill pill-wrap pill-${status && status.echolink_registered ? "ok" : (status && status.echolink_enabled ? "warn" : "neutral")}`}>
-                  <span className="pill-dot" />
-                  EchoLink {status && status.echolink_callsign ? status.echolink_callsign : "(Unset)"}{status && status.echolink_discovered_node ? ` (#${status.echolink_discovered_node})` : ""}: {status ? status.echolink_reg_status : "—"}
-                </span>
+                {(() => {
+                  const aslOn = !!(status && status.allstar_enabled);
+                  const aslOk = !!(status && status.allstar_registered);
+                  const aslNode = (status && status.allstar_node) ? `#${status.allstar_node}` : "";
+                  const aslRaw = (status && status.allstar_reg_status) || "";
+                  const aslTxt = !aslOn
+                    ? "AllStar · Off"
+                    : aslOk
+                      ? `AllStar ${aslNode} · Online`.replace(/\s+/g, " ")
+                      : `AllStar ${aslNode} · ${aslRaw.replace(/\s*\(AllStar Node [^)]+\)/i, "") || "Connecting"}`.replace(/\s+/g, " ");
+                  return (
+                    <span className={`pill pill-wrap pill-${aslOk ? "ok" : (aslOn ? "warn" : "neutral")}`} title={aslRaw || undefined}>
+                      <span className="pill-dot" />
+                      {aslTxt}
+                    </span>
+                  );
+                })()}
+                {(() => {
+                  const elOn = !!(status && status.echolink_enabled);
+                  const elOk = !!(status && status.echolink_registered);
+                  const elCs = (status && status.echolink_callsign) || "";
+                  const elNode = (status && status.echolink_discovered_node) ? ` (#${status.echolink_discovered_node})` : "";
+                  const elRaw = (status && status.echolink_reg_status) || "";
+                  const elVia = elRaw.includes("Proxy") ? " · Proxy" : (elOk ? " · Direct" : "");
+                  const elTxt = !elOn
+                    ? "EchoLink · Off"
+                    : elOk
+                      ? `EchoLink ${elCs}${elNode} · Online${elVia}`.replace(/\s+/g, " ")
+                      : `EchoLink ${elCs}${elNode} · ${elRaw || "Connecting"}`.replace(/\s+/g, " ");
+                  return (
+                    <span className={`pill pill-wrap pill-${elOk ? "ok" : (elOn ? "warn" : "neutral")}`} title={elRaw || undefined}>
+                      <span className="pill-dot" />
+                      {elTxt}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -462,7 +490,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                 type="text"
                 className="inp mono"
                 style={{ flex: 1, minWidth: 130 }}
-                placeholder={dialNet === "echolink" ? "Node # or Callsign (e.g. 9999 or *ECHOTEST*)" : "AllStar Node # (e.g. 55553)"}
+                placeholder={dialNet === "echolink" ? "Node # or Callsign" : "AllStar Node #"}
                 value={dialNode}
                 onChange={(e) => setDialNode(e.target.value.replace(dialNet === "echolink" ? /[^0-9A-Za-z*-]/g : /[^0-9A-Za-z-]/g, ""))}
               />
@@ -518,23 +546,28 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               <table className="tbl asl-links-tbl" style={{ width: "100%", fontSize: "0.84rem" }}>
                 <thead>
                   <tr>
-                    <th className="col-hide-sm">Network</th><th>Node</th><th className="col-hide-sm">Mode</th><th>Codec</th><th>State</th><th className="col-hide-sm">Connected</th><th></th>
+                    <th className="col-hide-sm col-hide-md col-net">Network</th><th className="col-node">Node</th><th className="col-hide-sm col-hide-md col-hide-lg col-mode">Mode</th><th className="col-codec">Codec</th><th className="col-state">State</th><th className="col-hide-sm col-elapsed">Connected</th><th className="col-act"></th>
                   </tr>
                 </thead>
                 <tbody>
                   {links.map((lk, idx) => (
                     <tr key={idx}>
-                      <td className="col-hide-sm"><Pill tone={lk.network === "echolink" ? "warn" : "ok"}>{lk.network === "echolink" ? "EchoLink" : "AllStar"}</Pill></td>
-                      <td className="mono col-node"><b>{lk.node}</b> {lk.label && lk.label !== lk.node ? <span className="dim">({lk.label})</span> : null}</td>
-                      <td className="col-hide-sm">{lk.mode}</td>
-                      <td className="col-pill">
-                        <Pill tone={codecPillTone(lk.codec)} dot title={lk.codec_warn || `Negotiated audio codec: ${lk.codec || "Unknown"}`}>
-                          {fmtCodecBadge(lk.codec, lk.codec_kbps)}
+                      <td className="col-hide-sm col-hide-md col-net"><Pill tone={lk.network === "echolink" ? "warn" : "ok"}>{lk.network === "echolink" ? "EchoLink" : "AllStar"}</Pill></td>
+                      <td className="mono col-node">
+                        <b>{lk.node}</b>
+                        {lk.label && lk.label !== lk.node && !lk.label.includes(lk.node)
+                          ? <> <span className="dim">({lk.label})</span></>
+                          : null}
+                      </td>
+                      <td className="col-hide-sm col-hide-md col-hide-lg col-mode">{lk.mode}</td>
+                      <td className="col-pill col-codec">
+                        <Pill className="asl-codec-pill" tone={codecPillTone(lk.codec)} dot title={lk.codec_warn || (lk.codec ? `${lk.codec}${lk.codec_kbps ? ` (${lk.codec_kbps} kbps)` : ""}` : "Unknown")}>
+                          {fmtCodecBadge(lk.codec)}
                         </Pill>
                       </td>
-                      <td className="col-pill"><Pill tone={lk.established === false ? "warn" : (lk.keyed ? "ok" : "muted")} dot>{lk.established === false ? "Connecting..." : (lk.keyed ? "RX Audio" : "Idle")}</Pill></td>
-                      <td className="mono dim col-hide-sm">{fmtElapsed(lk.elapsed_s)}</td>
-                      <td className="col-pill" style={{ textAlign: "right" }}>
+                      <td className="col-pill col-state"><Pill className="asl-state-pill" tone={lk.established === false ? "warn" : (lk.keyed ? "ok" : "muted")} dot>{lk.established === false ? "Connecting" : (lk.keyed ? "RX Audio" : "Idle")}</Pill></td>
+                      <td className="mono dim col-hide-sm col-elapsed">{fmtElapsed(lk.elapsed_s)}</td>
+                      <td className="col-pill col-act" style={{ textAlign: "right" }}>
                         {canOperate && (
                           <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/disconnect", { node: lk.node }, `Disconnected ${lk.node}`)}>
                             Disconnect
@@ -548,7 +581,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
             </div>
           )}
           <div className="dim mono" style={{ fontSize: "0.73rem", marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-            Codec priority (highest → lowest): SLIN (128k) → ULAW (64k) → ALAW (64k) → G.726 (32k) → G.726-AAL2 (32k) → ADPCM (32k) → GSM (13k)
+            Codec priority: SLIN → ULAW → ALAW → G.726 → ADPCM → GSM
           </div>
         </Card>
 
@@ -561,7 +594,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                   type="text"
                   className="inp mono"
                   style={{ fontSize: "1rem", letterSpacing: 2 }}
-                  placeholder="*355553"
+                  placeholder="*3<node>"
                   value={dtmfInput}
                   onChange={(e) => setDtmfInput(e.target.value.toUpperCase().replace(/[^0-9A-D*#]/g, ""))}
                 />
@@ -746,8 +779,8 @@ function AllstarRfPage({ isAdmin }) {
             {simplex ? (
               <>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="dim asl-wwara-lbl">WWARA 2m Simplex (non-calling):</span>
-                  {ALLSTAR_WWARA_2M_SIMPLEX.map((b) => (
+                  <span className="dim asl-band-lbl">2m Simplex:</span>
+                  {ALLSTAR_2M_SIMPLEX.map((b) => (
                     <button
                       key={b.label}
                       type="button"
@@ -760,8 +793,8 @@ function AllstarRfPage({ isAdmin }) {
                   ))}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="dim asl-wwara-lbl">WWARA 70cm Simplex Hotspots:</span>
-                  {ALLSTAR_WWARA_SIMPLEX.map((b) => (
+                  <span className="dim asl-band-lbl">70cm Simplex:</span>
+                  {ALLSTAR_70CM_SIMPLEX.map((b) => (
                     <button
                       key={b.label}
                       type="button"
@@ -777,8 +810,8 @@ function AllstarRfPage({ isAdmin }) {
             ) : (
               <>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="dim asl-wwara-lbl">WWARA 2m SNP Pair (-600k):</span>
-                  {ALLSTAR_WWARA_2M_SNP.map((b) => (
+                  <span className="dim asl-band-lbl">2m Duplex (-600k):</span>
+                  {ALLSTAR_2M_DUPLEX.map((b) => (
                     <button
                       key={b.label}
                       type="button"
@@ -792,8 +825,8 @@ function AllstarRfPage({ isAdmin }) {
                   ))}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="dim asl-wwara-lbl">WWARA 1.25m SNP Pairs (-1.6M):</span>
-                  {ALLSTAR_WWARA_125M_SNP.map((b) => (
+                  <span className="dim asl-band-lbl">1.25m Duplex (-1.6M):</span>
+                  {ALLSTAR_125M_DUPLEX.map((b) => (
                     <button
                       key={b.label}
                       type="button"
@@ -807,14 +840,14 @@ function AllstarRfPage({ isAdmin }) {
                   ))}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="dim asl-wwara-lbl">WWARA 70cm Duplex Pairs (±9M):</span>
-                  {ALLSTAR_WWARA_DUPLEX.map((b) => (
+                  <span className="dim asl-band-lbl">70cm Duplex (±9M):</span>
+                  {ALLSTAR_70CM_DUPLEX.map((b) => (
                     <button
                       key={b.label}
                       type="button"
                       className="btn ghost sm mono"
                       disabled={!isAdmin}
-                      title={`Node RX ${b.rx} / Node TX ${b.tx} MHz (TX/RX swappable per WWARA)`}
+                      title={`Node RX ${b.rx} / Node TX ${b.tx} MHz (RX/TX swappable)`}
                       onClick={() => { setSimplex(false); setForm((p) => ({ ...p, rx_freq_mhz: b.rx, tx_freq_mhz: b.tx })); }}
                     >
                       {b.desc}
@@ -1026,7 +1059,7 @@ function AllstarRfPage({ isAdmin }) {
         <Card title="Saved RF Channel Presets" sub="1-click simplex / split frequency profiles (also callable via DTMF macros!)" className="span-12">
           {isAdmin && (
             <div className="asl-connect-row" style={{ marginBottom: 12 }}>
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. WWARA Hotspot 430.4375 / 439.4375)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value)} />
+              <input type="text" className="inp" style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. 70cm Hotspot)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value)} />
               <button type="button" className="btn ghost" disabled={busy} onClick={addPreset}>+ Save Current RF Settings as Preset</button>
               <button type="button" className="btn primary" disabled={busy} onClick={() => save()}>{busy ? "Applying..." : "Apply & Save RF Settings"}</button>
             </div>
@@ -1187,7 +1220,7 @@ function AllstarLinksPage({ isAdmin }) {
           </div>
           <div className="form-grid">
             <Field label="AllStar Node Number">
-              <input type="text" className="inp mono" placeholder="e.g. 55553" value={form.allstar_node || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_node: e.target.value.replace(/[^0-9]/g, "") }))} disabled={!isAdmin} />
+              <input type="text" className="inp mono" placeholder="Node #" value={form.allstar_node || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_node: e.target.value.replace(/[^0-9]/g, "") }))} disabled={!isAdmin} />
             </Field>
             <Field label="Station Callsign">
               <input type="text" className="inp mono" placeholder="e.g. N0CALL" value={form.allstar_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_callsign: e.target.value.toUpperCase() }))} disabled={!isAdmin} />

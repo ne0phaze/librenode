@@ -641,8 +641,8 @@ static void* allstar_dsp_thread(void* arg) {
             }
         } else if (!eff_cor) {
             // Simplex priority: only transmit remote network audio when local HT is not transmitting!
-            // Pre-buffer 60 ms (480 samples = 3 IAX2 packets) before keying PTT from idle so WAN
-            // packet jitter never underruns the FPGA TX FIFO mid-speech (fallback after 90 ms for short beeps).
+            // Pre-buffer 80 ms (640 samples = 4 IAX2 packets) before keying PTT from idle so WAN
+            // and multi-site voter jitter never underruns the FPGA TX FIFO mid-speech (fallback after 110 ms for short beeps).
             int net_avail = allstar_net_rx_avail(&d->net);
             int net_ready = 0;
             if (d->fpga.ptt_state) {
@@ -650,7 +650,7 @@ static void* allstar_dsp_thread(void* arg) {
                 if (net_avail == 0) d->net_jbuf_first_ms = 0;
             } else if (net_avail > 0) {
                 if (d->net_jbuf_first_ms == 0) d->net_jbuf_first_ms = now_ms;
-                if (net_avail >= 480 || (int32_t)(now_ms - d->net_jbuf_first_ms) >= 90) {
+                if (net_avail >= 640 || (int32_t)(now_ms - d->net_jbuf_first_ms) >= 110) {
                     net_ready = 1;
                     d->net_jbuf_first_ms = 0;
                 }

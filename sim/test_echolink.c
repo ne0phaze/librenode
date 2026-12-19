@@ -276,12 +276,118 @@ int main(void) {
     assert(allstar_net_disconnect(&net, "9999") == 1);
     usleep(100000);
     assert(mp.saw_bye == 1);
-    printf("[4/4] PASS: Proxied RTCP SDES handshake, 0xC0/PT=3 4-frame GSM audio (%d PCM smp), & RTCP BYE verified.\n", rx_got);
+    printf("[4/5] PASS: Proxied RTCP SDES handshake, 0xC0/PT=3 4-frame GSM audio (%d PCM smp), & RTCP BYE verified.\n", rx_got);
+
+    // 5. IAX2 RFC 5456 reliability + app_rpt !NEWKEY1! / periodic "L " keepalive + VNAK + stale-call guard
+    {
+        int psock = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(psock >= 0);
+        struct timeval tv = {0, 200000};
+        setsockopt(psock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in paddr;
+        memset(&paddr, 0, sizeof(paddr));
+        paddr.sin_family = AF_INET;
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        paddr.sin_port = 0;
+        assert(bind(psock, (struct sockaddr*)&paddr, sizeof(paddr)) == 0);
+        socklen_t palen = sizeof(paddr);
+        assert(getsockname(psock, (struct sockaddr*)&paddr, &palen) == 0);
+
+        struct sockaddr_in laddr;
+        socklen_t lalen = sizeof(laddr);
+        assert(getsockname(net.iax_sock, (struct sockaddr*)&laddr, &lalen) == 0);
+        laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+        AllstarPeer* p = &net.peers[0];
+        memset(p, 0, sizeof(*p));
+        asl_codec_ctx_init(&p->codec_ctx);
+        p->active = 1;
+        p->network = PEER_NET_ALLSTAR;
+        p->addr = paddr;
+        p->local_callno = 200;
+        p->oseq = 1; // Simulate NEW(oseq=0) already sent
+        p->iseq = 0;
+        p->ts_base_ms = asl_now_ms();
+        p->connected_at = time(NULL);
+        p->last_ping_at = p->connected_at;
+        snprintf(p->node, sizeof(p->node), "2462");
+
+        // Helper macro-like packet sender from mock remote peer (src_call=5000) -> net.iax_sock
+        uint8_t pkt[64];
+        // 5a. Send ACCEPT (oseq=0, iseq=1, dst_call=200, codec=ULAW)
+        memset(pkt, 0, sizeof(pkt));
+        pkt[0] = 0x80 | (5000 >> 8); pkt[1] = 5000 & 0xFF;
+        pkt[2] = (200 >> 8) & 0x7F;  pkt[3] = 200 & 0xFF;
+        pkt[8] = 0; pkt[9] = 1; pkt[10] = 6; pkt[11] = 7; // ACCEPT
+        pkt[12] = 0x09; pkt[13] = 4; pkt[14] = 0; pkt[15] = 0; pkt[16] = 0; pkt[17] = 4;
+        assert(sendto(psock, pkt, 18, 0, (struct sockaddr*)&laddr, sizeof(laddr)) == 18);
+        allstar_net_poll(&net, &cfg);
+        assert(p->established == 1 && p->iseq == 1);
+
+        // Drain ACK for ACCEPT
+        uint8_t rx[256];
+        ssize_t rn = recvfrom(psock, rx, sizeof(rx), 0, NULL, NULL);
+        assert(rn >= 12 && rx[10] == 6 && rx[11] == 4 && rx[9] == 1);
+
+        // 5b. Send ANSWER (oseq=1, iseq=1, dst_call=200) -> must emit ACK, "!NEWKEY1!", and "L "
+        pkt[8] = 1; pkt[9] = 1; pkt[10] = 4; pkt[11] = 4; // CONTROL ANSWER
+        assert(sendto(psock, pkt, 12, 0, (struct sockaddr*)&laddr, sizeof(laddr)) == 12);
+        allstar_net_poll(&net, &cfg);
+        assert(p->iseq == 2 && p->sent_link_text == 1);
+        int saw_newkey1 = 0, saw_linklist = 0;
+        for (int k = 0; k < 4; ++k) {
+            rn = recvfrom(psock, rx, sizeof(rx), 0, NULL, NULL);
+            if (rn < 12) break;
+            if (rx[10] == 7 && rn > 12) {
+                if (strcmp((const char*)(rx + 12), "!NEWKEY1!") == 0) saw_newkey1 = 1;
+                if (strcmp((const char*)(rx + 12), "L ") == 0) saw_linklist = 1;
+            }
+        }
+        assert(saw_newkey1 == 1 && saw_linklist == 1);
+
+        // 5c. Send duplicate ANSWER (oseq=1) -> must NOT rewind p->iseq (stays 2)
+        assert(sendto(psock, pkt, 12, 0, (struct sockaddr*)&laddr, sizeof(laddr)) == 12);
+        allstar_net_poll(&net, &cfg);
+        assert(p->iseq == 2);
+        rn = recvfrom(psock, rx, sizeof(rx), 0, NULL, NULL);
+        assert(rn >= 12 && rx[10] == 6 && rx[11] == 4 && rx[9] == 2);
+
+        // 5d. Send VNAK (ftype=6, sub=18, iseq=1) -> must retransmit oseq=1 with R bit (0x80) and NOT bump iseq!
+        pkt[8] = 2; pkt[9] = 1; pkt[10] = 6; pkt[11] = 18; // VNAK
+        assert(sendto(psock, pkt, 12, 0, (struct sockaddr*)&laddr, sizeof(laddr)) == 12);
+        allstar_net_poll(&net, &cfg);
+        assert(p->iseq == 2);
+        int saw_retrans = 0;
+        for (int k = 0; k < 4; ++k) {
+            rn = recvfrom(psock, rx, sizeof(rx), 0, NULL, NULL);
+            if (rn < 12) break;
+            if (rx[10] == 7 && (rx[2] & 0x80) && rx[8] == 1) saw_retrans = 1;
+        }
+        assert(saw_retrans == 1);
+
+        // 5e. Backdate last_link_tx_at by 16 s -> must emit periodic "L " keepalive!
+        p->last_link_tx_at = time(NULL) - 16;
+        allstar_net_poll(&net, &cfg);
+        rn = recvfrom(psock, rx, sizeof(rx), 0, NULL, NULL);
+        assert(rn >= 14 && rx[10] == 7 && strcmp((const char*)(rx + 12), "L ") == 0);
+
+        // 5f. Send stale HANGUP with wrong dst_call (199 != 200) from same IP:port -> must NOT drop active call!
+        pkt[2] = (199 >> 8) & 0x7F; pkt[3] = 199 & 0xFF;
+        pkt[8] = 2; pkt[9] = 1; pkt[10] = 6; pkt[11] = 5; // HANGUP
+        assert(sendto(psock, pkt, 12, 0, (struct sockaddr*)&laddr, sizeof(laddr)) == 12);
+        allstar_net_poll(&net, &cfg);
+        assert(p->active == 1);
+
+        asl_codec_ctx_destroy(&p->codec_ctx);
+        p->active = 0;
+        close(psock);
+        printf("[5/5] PASS: IAX2 !NEWKEY1! + periodic 15s 'L ' keepalive, duplicate iseq guard, VNAK retransmit & stale-call guard verified.\n");
+    }
 
     mp.stop = 1;
     allstar_net_close(&net);
     pthread_join(mtid, NULL);
     close(mp.listen_fd);
-    printf("=== ALL ECHOLINK DIRECTORY, PROXY & GSM TESTS PASSED! ===\n");
+    printf("=== ALL ECHOLINK & IAX2 PROTOCOL TESTS PASSED! ===\n");
     return 0;
 }

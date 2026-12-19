@@ -197,7 +197,47 @@ static int test_dev_meter_cal(void) {
         fprintf(stderr, "FAIL: dev meter 5.00 kHz cal got %.2f kHz\n", d5);
         return 1;
     }
-    printf("[5/5] PASS: Service-monitor FM deviation meter calibrated (3.00->%.2f kHz, 5.00->%.2f kHz, click+DC immune).\n", d3, d5);
+    printf("[5/6] PASS: Service-monitor FM deviation meter calibrated (3.00->%.2f kHz, 5.00->%.2f kHz, click+DC immune).\n", d3, d5);
+    return 0;
+}
+
+static int test_g726_silence_stability(void) {
+    // Regression test for ITU-T G.726 FLOAT A/B negative-zero signed representation (0x20 - 0x400 = -992):
+    // Excite predictor with 1 kHz speech-level tone, then feed 80 B of 0xFF (-0 codewords, Asterisk silence).
+    // With the old unsigned 0xFC20 bug, predictor taps exploded and emitted huge popping spikes!
+    AslCodecCtx ctx;
+    asl_codec_ctx_init(&ctx);
+    int16_t pcm[160], dec[160];
+    uint8_t wire[80];
+    for (int f = 0; f < 5; ++f) {
+        for (int i = 0; i < 160; ++i) {
+            pcm[i] = (int16_t)llround(10000.0 * sin(2.0 * M_PI * 750.0 * (double)(f * 160 + i) / 8000.0));
+        }
+        int wl = asl_codec_encode(&ctx, ASL_FMT_G726_AAL2, pcm, 160, wire, (int)sizeof(wire));
+        if (wl != 80) return 1;
+        int dl = asl_codec_decode(&ctx, ASL_FMT_G726_AAL2, wire, wl, dec, 160);
+        if (dl != 160) return 1;
+    }
+    // Now decode 2 frames of 0xFF (G.726 -0 silence codewords)
+    memset(wire, 0xFF, sizeof(wire));
+    if (asl_codec_decode(&ctx, ASL_FMT_G726_AAL2, wire, 80, dec, 160) != 160) return 1;
+    if (ctx.g726_dec.dq[0] != (0x20 - 0x400)) {
+        fprintf(stderr, "FAIL: G.726 -0 dq[0]=%d expected %d\n", ctx.g726_dec.dq[0], 0x20 - 0x400);
+        return 1;
+    }
+    if (asl_codec_decode(&ctx, ASL_FMT_G726_AAL2, wire, 80, dec, 160) != 160) return 1;
+    int max_sil = 0;
+    for (int i = 0; i < 160; ++i) {
+        int a = dec[i] < 0 ? -dec[i] : dec[i];
+        if (a > max_sil) max_sil = a;
+    }
+    asl_codec_ctx_destroy(&ctx);
+    if (max_sil > 32) {
+        fprintf(stderr, "FAIL: G.726 -0 silence predictor instability (peak=%d > 32)\n", max_sil);
+        return 1;
+    }
+    printf("[6/6] PASS: G.726-AAL2 ITU-T negative-zero & predictor stability verified (silence peak=%d, dq[0]=%d).\n",
+           max_sil, 0x20 - 0x400);
     return 0;
 }
 
@@ -208,6 +248,7 @@ int main(void) {
     if (test_codec_snr() != 0) return 1;
     if (test_post_dsp_dtmf() != 0) return 1;
     if (test_dev_meter_cal() != 0) return 1;
+    if (test_g726_silence_stability() != 0) return 1;
     printf("=== ALL CODEC, DTMF, DEVMETER & CRYPTO TESTS PASSED! ===\n");
     return 0;
 }

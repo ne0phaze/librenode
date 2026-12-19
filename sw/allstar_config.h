@@ -364,7 +364,7 @@ static int asl_jbool(const char* src, const char* key, int* out) {
 
 static void allstar_config_defaults(AllstarConfig* c) {
     memset(c, 0, sizeof(*c));
-    c->rx_freq_mhz        = 430.4125;  // WWARA 70cm low-power simplex hotspot default
+    c->rx_freq_mhz        = 430.4125;  // 70cm low-power simplex hotspot default
     c->tx_freq_mhz        = 430.4125;
     c->bw_narrow          = 0;         // 25 kHz standard amateur FM (+/-5 kHz)
     c->tx_port            = 1;
@@ -444,14 +444,14 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->macros[2].enabled = 1;
 
     snprintf(c->macros[3].code, sizeof(c->macros[3].code), "*54");
-    snprintf(c->macros[3].label, sizeof(c->macros[3].label), "Switch to WWARA 1.25m SNP 1");
+    snprintf(c->macros[3].label, sizeof(c->macros[3].label), "Switch to 1.25m Duplex Preset");
     snprintf(c->macros[3].action, sizeof(c->macros[3].action), "switch_preset");
     snprintf(c->macros[3].target, sizeof(c->macros[3].target), "1");
     c->macros[3].enabled = 1;
 
-    // Seed official WWARA 2m & 1.25m SNP frequency pairs (calling & voice simplex omitted)
+    // Seed default 2m & 1.25m duplex frequency pairs (calling channels omitted)
     c->preset_cnt = 2;
-    snprintf(c->presets[0].label, sizeof(c->presets[0].label), "WWARA 2m SNP (144.690/145.290)");
+    snprintf(c->presets[0].label, sizeof(c->presets[0].label), "2m Duplex (144.690/145.290)");
     c->presets[0].rx_freq_mhz = 144.690;
     c->presets[0].tx_freq_mhz = 145.290;
     c->presets[0].rx_ctcss_hz = 100.0;
@@ -459,7 +459,7 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->presets[0].bw_narrow   = 0;
     snprintf(c->presets[0].sql_mode, sizeof(c->presets[0].sql_mode), "ctcss");
 
-    snprintf(c->presets[1].label, sizeof(c->presets[1].label), "WWARA 1.25m SNP 1 (222.400/224.000)");
+    snprintf(c->presets[1].label, sizeof(c->presets[1].label), "1.25m Duplex (222.400/224.000)");
     c->presets[1].rx_freq_mhz = 222.400;
     c->presets[1].tx_freq_mhz = 224.000;
     c->presets[1].rx_ctcss_hz = 100.0;

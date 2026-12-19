@@ -125,7 +125,7 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         {tab === "signin" ? (
           <form onSubmit={submitLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <Field label="Username">
-              <input type="text" className="inp" value={user} onChange={(e) => setUser(e.target.value)} placeholder="admin" autoComplete="username" required />
+              <input type="text" className="inp" value={user} onChange={(e) => setUser(e.target.value)} placeholder="Enter username" autoComplete="username" required />
             </Field>
             <Field label="Password">
               <input type="password" className="inp" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="••••••••" autoComplete="current-password" required />

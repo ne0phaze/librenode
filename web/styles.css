@@ -331,7 +331,7 @@ select.inp { cursor: pointer; }
 .asl-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .asl-meter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 14px; width: 100%; max-width: 100%; }
 .asl-meter-grid > * { min-width: 0; max-width: 100%; }
-.asl-wwara-lbl { font-size: 0.78rem; min-width: 185px; }
+.asl-band-lbl { font-size: 0.78rem; min-width: 140px; }
 .asl-connect-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; width: 100%; max-width: 100%; }
 .asl-dtmf-row { display: flex; gap: 8px; margin-bottom: 10px; width: 100%; max-width: 100%; }
 .asl-dtmf-row > .inp { flex: 1 1 0; min-width: 0; width: 0; }
@@ -868,6 +868,32 @@ select.inp { cursor: pointer; }
   .cal-readouts { grid-template-columns: 1fr 1fr; }
 }
 
+/* Multi-viewport Active Links table: table-layout:auto prevents crushing Node text or clipping pills,
+   while fixed-width State/Codec pills + tabular-nums Connected timer keep columns 100% locked horizontally! */
+.tbl.asl-links-tbl { table-layout: auto; width: 100%; }
+.tbl.asl-links-tbl th, .tbl.asl-links-tbl td { white-space: nowrap; }
+.tbl.asl-links-tbl .col-node { white-space: normal; word-break: normal; overflow-wrap: break-word; min-width: 130px; }
+.tbl.asl-links-tbl .col-pill { white-space: nowrap; width: 1%; }
+.tbl.asl-links-tbl .col-elapsed { min-width: 72px; width: 1%; font-variant-numeric: tabular-nums; }
+.tbl.asl-links-tbl .col-act { width: 1%; }
+.tbl.asl-links-tbl .asl-codec-pill { min-width: 68px; justify-content: center; }
+.tbl.asl-links-tbl .asl-state-pill { min-width: 92px; justify-content: center; }
+
+/* Standard Desktop / Laptop (1101px–1440px: 1280x720, 1366x768, 1440x900) */
+@media (min-width: 1101px) and (max-width: 1440px) {
+  .tbl.asl-links-tbl .col-hide-lg { display: none; }
+  .tbl.asl-links-tbl th, .tbl.asl-links-tbl td { padding: 9px 7px; }
+}
+
+/* Landscape Smartphone & Tablet (601px–1024px: landscape phones & tablets) */
+@media (min-width: 601px) and (max-width: 1024px) {
+  .asl-meter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .tbl.asl-links-tbl .col-hide-md { display: none; }
+  .tbl.asl-links-tbl th, .tbl.asl-links-tbl td { padding: 8px 7px; }
+  .tbl.asl-links-tbl .col-node { min-width: 120px; }
+}
+
+/* Portrait Smartphone (<= 600px: compact & standard phones in vertical orientation) */
 @media (max-width: 600px) {
   :root { --gap: 10px; }
   .crumb-root { display: none; }
@@ -880,11 +906,13 @@ select.inp { cursor: pointer; }
   .card-sub { font-size: 11.5px; }
   .card-body { padding: 12px 14px; }
   .asl-meter-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .asl-links-tbl .col-hide-sm { display: none; }
-  .asl-links-tbl th, .asl-links-tbl td { padding: 7px 5px; font-size: 12px; }
-  .asl-links-tbl .col-node { white-space: normal; word-break: break-word; min-width: 84px; }
-  .asl-links-tbl .col-pill { white-space: nowrap; width: 1%; }
-  .asl-links-tbl .btn.sm { min-height: 32px; padding: 4px 8px; font-size: 11.5px; white-space: nowrap; }
+  .tbl.asl-links-tbl .col-hide-sm { display: none; }
+  .tbl.asl-links-tbl th, .tbl.asl-links-tbl td { padding: 7px 5px; font-size: 12px; }
+  .tbl.asl-links-tbl .col-node { white-space: normal; word-break: normal; overflow-wrap: break-word; min-width: 92px; }
+  .tbl.asl-links-tbl .col-pill { white-space: nowrap; width: 1%; }
+  .tbl.asl-links-tbl .asl-codec-pill { min-width: 58px; justify-content: center; }
+  .tbl.asl-links-tbl .asl-state-pill { min-width: 72px; justify-content: center; }
+  .tbl.asl-links-tbl .btn.sm { min-height: 32px; padding: 4px 8px; font-size: 11.5px; white-space: nowrap; }
   .pill { font-size: clamp(9.5px, 2.6vw, 11px); padding: 3px 7px; gap: 4px; letter-spacing: 0.02em; }
   .btn { max-width: 100%; white-space: normal; text-align: center; }
 
@@ -898,7 +926,7 @@ select.inp { cursor: pointer; }
   .asl-connect-row > select.inp,
   .asl-connect-row > input.inp,
   .asl-connect-row > button.btn { width: 100% !important; min-width: 0 !important; flex: 1 1 100% !important; justify-content: center; }
-  .asl-wwara-lbl { min-width: 0; width: 100%; margin-bottom: 2px; }
+  .asl-band-lbl { min-width: 0; width: 100%; margin-bottom: 2px; }
 
   /* Compact tables & grids */
   .tbl th, .tbl td { padding: 8px 8px; font-size: 12.5px; }

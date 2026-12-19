@@ -269,15 +269,24 @@ static inline int asl_g726_reconstruct(int sign, int dqln, int y) {
 static inline void asl_g726_update(int y, int wi, int fi, int dq, int sr, int dqsez, AslG726State* s) {
     static const int p2[15] = {1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384};
     int mag = dq & 0x7FFF;
-    int dq0 = (mag == 0) ? ((dq >= 0) ? 0x20 : 0xFC20) : 0;
-    if (mag != 0) {
+    // ITU-T G.726 FLOAT A: negative zero must be signed negative (0x20 - 0x400 = -992), NOT unsigned 0xFC20!
+    int dq0;
+    if (mag == 0) {
+        dq0 = (dq >= 0) ? 0x20 : (0x20 - 0x400);
+    } else {
         int exp = asl_g726_quan(mag, p2, 15);
         dq0 = (dq >= 0) ? ((exp << 6) + ((mag << 6) >> exp))
                         : ((exp << 6) + ((mag << 6) >> exp) - 0x400);
     }
     int pk0 = (dqsez < 0) ? 1 : 0;
     int sigpk = (dqsez == 0) ? 1 : 0;
-    int tr = (s->td == 1 && mag > 2972) ? 1 : 0;
+    // Exact ITU-T G.726 TRANS tone/transition detector (matches Asterisk codec_g726.c)
+    int ylint  = s->yl >> 15;
+    int ylfrac = (s->yl >> 10) & 0x1F;
+    int thr1   = (32 + ylfrac) << ylint;
+    int thr2   = (ylint > 9) ? (31 << 10) : thr1;
+    int dqthr  = (thr2 + (thr2 >> 1)) >> 1;
+    int tr     = (s->td == 0 || mag <= dqthr) ? 0 : 1;
 
     int yu = y + ((wi - y) >> 5);
     if (yu < 544) yu = 544;
@@ -326,16 +335,19 @@ static inline void asl_g726_update(int y, int wi, int fi, int dq, int sr, int dq
     }
     for (int i = 5; i > 0; --i) s->dq[i] = s->dq[i - 1];
     s->dq[0] = dq0;
-    int srmag = (sr < 0) ? (-sr) : sr;
+    // Exact ITU-T G.726 FLOAT B: negative saturation must be signed negative (0x20 - 0x400 = -992)!
     int sr0;
-    if (srmag == 0) {
+    if (sr == 0) {
         sr0 = 0x20;
-    } else if (srmag > 32767) {
-        sr0 = (sr < 0) ? 0xFBFF : 0x3FF;
+    } else if (sr > 0) {
+        int exp = asl_g726_quan(sr, p2, 15);
+        sr0 = (exp << 6) + ((sr << 6) >> exp);
+    } else if (sr > -0x8000) {
+        int sm = -sr;
+        int exp = asl_g726_quan(sm, p2, 15);
+        sr0 = (exp << 6) + ((sm << 6) >> exp) - 0x400;
     } else {
-        int exp = asl_g726_quan(srmag, p2, 15);
-        sr0 = (exp << 6) + ((srmag << 6) >> exp);
-        if (sr < 0) sr0 = sr0 - 0x400;
+        sr0 = 0x20 - 0x400;
     }
     s->sr[1] = s->sr[0];
     s->sr[0] = sr0;

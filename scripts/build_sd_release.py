@@ -56,6 +56,42 @@ NOOP_STUB = """#!/bin/sh
 exit 0
 """
 
+CHRONY_CONF = """# LibreNode NTP Configuration (global pool.ntp.org + optional GPSDO SHM)
+pool pool.ntp.org iburst maxsources 4
+
+refclock SHM 0 refid NMEA offset 0.000 precision 1e-3 poll 3
+makestep 1 -1
+rtcsync
+allow
+"""
+
+UDHCPC_DNS_NTP_HOOK = """#!/bin/sh
+# Ensure DNS fallback (Quad9 9.9.9.9 / Cloudflare 1.1.1.1 / Google 8.8.8.8) when DHCP omits DNS,
+# and kick chronyd online once an interface gets a lease.
+case "$1" in
+  bound|renew)
+    RES=/etc/resolv.conf
+    CNT=$(grep -c '^nameserver ' "$RES" 2>/dev/null || echo 0)
+    if [ "$CNT" -eq 0 ]; then
+      GW=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+      [ -n "$GW" ] && echo "nameserver $GW" >> "$RES" && CNT=$((CNT + 1))
+    fi
+    for fb in 9.9.9.9 1.1.1.1 8.8.8.8; do
+      [ "$CNT" -ge 3 ] && break
+      grep -q "^nameserver $fb" "$RES" 2>/dev/null && continue
+      echo "nameserver $fb" >> "$RES"
+      CNT=$((CNT + 1))
+    done
+    grep -q '^options ' "$RES" 2>/dev/null || echo "options timeout:2 attempts:1" >> "$RES"
+    if command -v chronyc >/dev/null 2>&1; then
+      chronyc -a online >/dev/null 2>&1 || true
+      chronyc -a burst 4/4 >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0
+"""
+
 S99LIBRENODE_BOOT_SCRIPT = """#!/bin/sh
 # LibreNode Standalone Open-Source FPGA RF Hotspot Init Script
 # Boots automatically out-of-the-box on a FAT32 microSD card (HTTP :80/:8089 + HTTPS :443/:8489)
@@ -65,9 +101,78 @@ CRT="$CFG_DIR/server.crt"
 KEY="$CFG_DIR/server.key"
 TLS_PIDS=/tmp/librenode_tls.pids
 
+ensure_dns() {
+  # Keep DHCP-supplied nameservers first; if DHCP did not provide DNS (static IP or
+  # default 8.8.8.8-only image), use gateway -> Quad9 (9.9.9.9) -> Cloudflare (1.1.1.1)
+  # -> Google (8.8.8.8), capped at Linux MAXNS=3.
+  GW=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}')
+  DHCP_NS=$(grep -E '^nameserver[[:space:]]+.*#' /etc/resolv.conf 2>/dev/null | awk '{print $2}')
+  TMP_RES=/tmp/librenode_resolv.conf
+  : > "$TMP_RES"
+  CNT=0
+  add_ns() {
+    [ -z "$1" ] && return
+    [ "$CNT" -ge 3 ] && return
+    grep -qx "nameserver $1" "$TMP_RES" 2>/dev/null && return
+    echo "nameserver $1" >> "$TMP_RES"
+    CNT=$((CNT + 1))
+  }
+  for ns in $DHCP_NS; do
+    add_ns "$ns"
+  done
+  if [ "$CNT" -eq 0 ]; then
+    add_ns "$GW"
+  fi
+  add_ns "9.9.9.9"
+  add_ns "1.1.1.1"
+  add_ns "8.8.8.8"
+  echo "options timeout:2 attempts:1" >> "$TMP_RES"
+  cat "$TMP_RES" > /etc/resolv.conf 2>/dev/null || true
+  rm -f "$TMP_RES"
+}
+
+ensure_ntp() {
+  if [ ! -f /etc/chrony.conf ] || ! grep -q "^pool pool.ntp.org" /etc/chrony.conf 2>/dev/null || grep -q "fr.pool.ntp.org" /etc/chrony.conf 2>/dev/null; then
+    cat > /etc/chrony.conf << 'EOF'
+pool pool.ntp.org iburst maxsources 4
+
+refclock SHM 0 refid NMEA offset 0.000 precision 1e-3 poll 3
+makestep 1 -1
+rtcsync
+allow
+EOF
+  fi
+  if [ -x /etc/init.d/S49chronyd ]; then
+    /etc/init.d/S49chronyd restart >/dev/null 2>&1 || true
+  elif command -v chronyd >/dev/null 2>&1; then
+    killall chronyd 2>/dev/null || true
+    chronyd >/dev/null 2>&1 || true
+  fi
+  if command -v chronyc >/dev/null 2>&1; then
+    chronyc -a online >/dev/null 2>&1 || true
+    chronyc -a burst 4/4 >/dev/null 2>&1 || true
+    chronyc waitsync 10 0.5 0.0 1 >/dev/null 2>&1 || true
+    chronyc -a makestep >/dev/null 2>&1 || true
+  fi
+}
+
 ensure_cert() {
   mkdir -p "$CFG_DIR" 2>/dev/null || true
+  NEED_CERT=0
   if [ ! -s "$CRT" ] || [ ! -s "$KEY" ]; then
+    NEED_CERT=1
+  elif command -v openssl >/dev/null 2>&1 && [ "$(date +%Y 2>/dev/null || echo 1970)" -ge 2024 ]; then
+    SUBJ=$(openssl x509 -in "$CRT" -noout -subject 2>/dev/null || true)
+    ENDDATE=$(openssl x509 -in "$CRT" -noout -enddate 2>/dev/null || true)
+    case "$SUBJ" in
+      *CN*librenode.local*)
+        case "$ENDDATE" in
+          *197[0-9]*|*198[0-9]*|*199[0-9]*) NEED_CERT=1 ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ "$NEED_CERT" -eq 1 ]; then
     if command -v openssl >/dev/null 2>&1; then
       openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$KEY" -out "$CRT" -days 3650 \
@@ -148,6 +253,11 @@ start() {
       echo -89 > "$SYS/out_voltage1_hardwaregain" 2>/dev/null || true
       echo fdd > "$SYS/ensm_mode" 2>/dev/null || true
     fi
+
+    # Ensure working DNS fallback (DHCP -> gateway -> Quad9 / Cloudflare / Google)
+    # and sync system clock via pool.ntp.org BEFORE TLS cert check / daemon start!
+    ensure_dns
+    ensure_ntp
 
     # Start HTTPS (:443 & :8489 -> loopback TLS backend :8091) and plain compat :8089 -> :80
     start_tls
@@ -334,19 +444,25 @@ def build_overlay(root_dir: str) -> list:
     html_bytes   = rd(os.path.join(root_dir, "web", "index.html"))
     stub_bytes   = NOOP_STUB.encode("utf-8")
     init_bytes   = S99LIBRENODE_BOOT_SCRIPT.encode("utf-8")
+    chrony_bytes = CHRONY_CONF.encode("utf-8")
+    hook_bytes   = UDHCPC_DNS_NTP_HOOK.encode("utf-8")
 
     return [
-        ("usr/bin/librenode_daemon",        0o100755, daemon_bytes),
-        ("usr/share",                       0o040755, b""),
-        ("usr/share/librenode",             0o040755, b""),
-        ("usr/share/librenode/index.html",  0o100644, html_bytes),
-        ("root/index.html",                 0o100644, html_bytes),
-        ("etc/init.d/S50mosquitto",         0o100755, stub_bytes),
-        ("etc/init.d/S60maia-httpd",        0o100755, stub_bytes),
-        ("etc/init.d/S61classifier",        0o100755, stub_bytes),
-        ("etc/init.d/S96plutostream",       0o100755, stub_bytes),
-        ("etc/init.d/S97datv",              0o100755, stub_bytes),
-        ("etc/init.d/S99librenode",         0o100755, init_bytes),
+        ("usr/bin/librenode_daemon",                        0o100755, daemon_bytes),
+        ("usr/share",                                       0o040755, b""),
+        ("usr/share/librenode",                             0o040755, b""),
+        ("usr/share/librenode/index.html",                  0o100644, html_bytes),
+        ("root/index.html",                                 0o100644, html_bytes),
+        ("etc/chrony.conf",                                 0o100644, chrony_bytes),
+        ("usr/share/udhcpc",                                0o040755, b""),
+        ("usr/share/udhcpc/default.script.d",               0o040755, b""),
+        ("usr/share/udhcpc/default.script.d/90-librenode",  0o100755, hook_bytes),
+        ("etc/init.d/S50mosquitto",                         0o100755, stub_bytes),
+        ("etc/init.d/S60maia-httpd",                        0o100755, stub_bytes),
+        ("etc/init.d/S61classifier",                        0o100755, stub_bytes),
+        ("etc/init.d/S96plutostream",                       0o100755, stub_bytes),
+        ("etc/init.d/S97datv",                              0o100755, stub_bytes),
+        ("etc/init.d/S99librenode",                         0o100755, init_bytes),
     ]
 
 

@@ -18,10 +18,10 @@ function Card({ title, sub, right, children, className = "", style }) {
   );
 }
 
-function Pill({ tone = "muted", dot = false, children, title }) {
+function Pill({ tone = "muted", dot = false, children, title, className = "", style }) {
   const cls = tone === "muted" ? "neutral" : tone;
   return (
-    <span className={`pill pill-${cls}`} title={title}>
+    <span className={`pill pill-${cls}${className ? ` ${className}` : ""}`} title={title} style={style}>
       {dot && <span className="pill-dot" />}
       {children}
     </span>

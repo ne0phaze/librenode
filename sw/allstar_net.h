@@ -33,6 +33,19 @@
 #include "allstar_codecs.h"
 
 #define ASL_MAX_PEERS 8
+#define ASL_IAX_TXQ_SIZE 16
+
+typedef struct {
+    int      active;
+    uint8_t  oseq;
+    uint32_t ts;
+    uint8_t  ftype;
+    uint8_t  sub;
+    uint16_t plen;
+    uint8_t  payload[384];
+    uint32_t sent_ms;
+    uint8_t  retries;
+} IaxTxFrame;
 
 // RFC 5456 IAX2 Full-Frame VOICE subclass <-> 32-bit AST_FORMAT_* bitmask
 // (if bit 7 set, subclass is C-bit compressed: 1U << (sub & 0x7F), e.g. G726 = 0x8B!)
@@ -149,7 +162,9 @@ typedef struct {
     uint32_t           last_full_voice_ms;
     int                need_full_voice; // Send Full Voice Frame (ftype=2, sub=4) before mini-frames
     int                local_keyed;     // We sent AST_CONTROL_RADIO_KEY (12) to this peer
-    int                sent_link_text;  // We sent app_rpt "L T<node>" / "L R<node>"
+    int                sent_link_text;  // We sent app_rpt !NEWKEY1! + initial "L ..." link telemetry
+    time_t             last_link_tx_at; // Last periodic app_rpt "L ..." linklist keepalive (every 15 s)
+    IaxTxFrame         txq[ASL_IAX_TXQ_SIZE]; // Outgoing reliable Full-Frame retransmit queue (RFC 5456)
     uint16_t           rtp_seq;
     uint32_t           rtp_ssrc;
     int                keyed;          // Remote peer currently transmitting audio
@@ -269,16 +284,16 @@ static size_t iax_add_ie(uint8_t* pkt, size_t pos, size_t cap, uint8_t ie, const
     return pos;
 }
 
-static void iax_send_full(AllstarNet* net, const struct sockaddr_in* dst,
-                          uint16_t src_call, uint16_t dst_call, uint32_t ts,
-                          uint8_t oseq, uint8_t iseq, uint8_t ftype, uint8_t subclass,
-                          const uint8_t* payload, size_t plen) {
+static void iax_send_full_ex(AllstarNet* net, const struct sockaddr_in* dst,
+                             uint16_t src_call, uint16_t dst_call, uint32_t ts,
+                             uint8_t oseq, uint8_t iseq, uint8_t ftype, uint8_t subclass,
+                             const uint8_t* payload, size_t plen, int retrans) {
     if (net->iax_sock < 0 || !dst) return;
     uint8_t buf[512];
     if (12 + plen > sizeof(buf)) return;
     buf[0]  = (uint8_t)(0x80 | ((src_call >> 8) & 0x7F));
     buf[1]  = (uint8_t)(src_call & 0xFF);
-    buf[2]  = (uint8_t)((dst_call >> 8) & 0x7F);
+    buf[2]  = (uint8_t)((retrans ? 0x80 : 0x00) | ((dst_call >> 8) & 0x7F));
     buf[3]  = (uint8_t)(dst_call & 0xFF);
     buf[4]  = (uint8_t)(ts >> 24);
     buf[5]  = (uint8_t)(ts >> 16);
@@ -286,10 +301,100 @@ static void iax_send_full(AllstarNet* net, const struct sockaddr_in* dst,
     buf[7]  = (uint8_t)(ts & 0xFF);
     buf[8]  = oseq;
     buf[9]  = iseq;
-    buf[10] = ftype;    // 6 = IAX control, 2 = Voice, 4 = Control
-    buf[11] = subclass; // 1=NEW, 4=ACK, 5=HANGUP, 7=ACCEPT, 11=PONG, 13=REGREQ, 15=REGACK
+    buf[10] = ftype;    // 6 = IAX control, 2 = Voice, 4 = Control, 7 = Text
+    buf[11] = subclass; // 1=NEW, 2=PING, 3=PONG, 4=ACK, 5=HANGUP, 7=ACCEPT, 11=LAGRQ, 12=LAGRP, 18=VNAK
     if (plen > 0 && payload) memcpy(buf + 12, payload, plen);
     (void)sendto(net->iax_sock, buf, 12 + plen, 0, (const struct sockaddr*)dst, sizeof(*dst));
+}
+
+static void iax_send_full(AllstarNet* net, const struct sockaddr_in* dst,
+                          uint16_t src_call, uint16_t dst_call, uint32_t ts,
+                          uint8_t oseq, uint8_t iseq, uint8_t ftype, uint8_t subclass,
+                          const uint8_t* payload, size_t plen) {
+    iax_send_full_ex(net, dst, src_call, dst_call, ts, oseq, iseq, ftype, subclass, payload, plen, 0);
+}
+
+// Send an RFC 5456 reliable Full Frame on an active AllStar peer and buffer it for ACK / VNAK retransmit
+static void iax_peer_send_reliable(AllstarNet* net, AllstarPeer* p, uint32_t ts,
+                                   uint8_t ftype, uint8_t subclass,
+                                   const uint8_t* payload, size_t plen) {
+    if (!net || !p || net->iax_sock < 0) return;
+    uint8_t seq = p->oseq++;
+    IaxTxFrame* slot = &p->txq[seq % ASL_IAX_TXQ_SIZE];
+    slot->active  = 1;
+    slot->oseq    = seq;
+    slot->ts      = ts;
+    slot->ftype   = ftype;
+    slot->sub     = subclass;
+    slot->plen    = (uint16_t)((plen <= sizeof(slot->payload)) ? plen : sizeof(slot->payload));
+    if (slot->plen > 0 && payload) memcpy(slot->payload, payload, slot->plen);
+    slot->sent_ms = asl_now_ms();
+    slot->retries = 0;
+    iax_send_full_ex(net, &p->addr, p->local_callno, p->remote_callno, ts,
+                     seq, p->iseq, ftype, subclass,
+                     slot->plen ? slot->payload : NULL, slot->plen, 0);
+}
+
+// Mark outgoing Full Frames with oseq < rx_iseq as ACKed (mod 256 signed diff)
+static void iax_peer_ack_up_to(AllstarPeer* p, uint8_t rx_iseq) {
+    for (int k = 0; k < ASL_IAX_TXQ_SIZE; ++k) {
+        if (p->txq[k].active && (int8_t)(p->txq[k].oseq - rx_iseq) < 0) {
+            p->txq[k].active = 0;
+        }
+    }
+}
+
+// Retransmit all unACKed outgoing Full Frames with oseq >= from_seq (for RFC 5456 VNAK)
+static void iax_peer_retransmit_from(AllstarNet* net, AllstarPeer* p, uint8_t from_seq) {
+    uint32_t now_ms = asl_now_ms();
+    for (int step = 0; step < ASL_IAX_TXQ_SIZE; ++step) {
+        uint8_t seq = (uint8_t)(from_seq + (uint8_t)step);
+        IaxTxFrame* slot = &p->txq[seq % ASL_IAX_TXQ_SIZE];
+        if (!slot->active || slot->oseq != seq) continue;
+        slot->sent_ms = now_ms;
+        if (slot->retries < 8) slot->retries++;
+        iax_send_full_ex(net, &p->addr, p->local_callno, p->remote_callno, slot->ts,
+                         slot->oseq, p->iseq, slot->ftype, slot->sub,
+                         slot->plen ? slot->payload : NULL, slot->plen, 1);
+    }
+}
+
+// Build & send app_rpt link list AST_FRAME_TEXT ("L " or "L T<other1>,R<other2>").
+// Real app_rpt excludes the target peer itself and resends every ~15-30 s (resets HamVoIP 46 s link watchdog!).
+static void iax_peer_send_linklist(AllstarNet* net, AllstarPeer* p) {
+    if (!net || !p || !p->established || !p->remote_callno) return;
+    char ltxt[256];
+    size_t pos = 0;
+    ltxt[pos++] = 'L';
+    ltxt[pos++] = ' ';
+    int count = 0;
+    for (int i = 0; i < ASL_MAX_PEERS; ++i) {
+        const AllstarPeer* o = &net->peers[i];
+        if (!o->active || !o->established || o == p) continue;
+        if (o->network != PEER_NET_ALLSTAR || !o->node[0]) continue;
+        if (strcmp(o->node, p->node) == 0) continue;
+        char mode = o->monitor_only ? 'R' : 'T';
+        int n = snprintf(ltxt + pos, sizeof(ltxt) - pos, "%s%c%s", count ? "," : "", mode, o->node);
+        if (n > 0 && pos + (size_t)n < sizeof(ltxt) - 1) {
+            pos += (size_t)n;
+            count++;
+        }
+    }
+    ltxt[pos] = '\0';
+    uint32_t tx_ts = asl_now_ms() - p->ts_base_ms;
+    // Match app_rpt.c: AST_FRAME_TEXT datalen = strlen + 1 (includes NUL terminator)
+    iax_peer_send_reliable(net, p, tx_ts, 7 /*TEXT*/, 0, (const uint8_t*)ltxt, pos + 1);
+    p->last_link_tx_at = time(NULL);
+}
+
+// Send app_rpt "!NEWKEY1!" handshake + initial "L ..." link telemetry once call is UP
+static void iax_peer_send_app_rpt_hello(AllstarNet* net, AllstarPeer* p) {
+    if (!net || !p || p->sent_link_text || !p->remote_callno) return;
+    p->sent_link_text = 1;
+    uint32_t tx_ts = asl_now_ms() - p->ts_base_ms;
+    static const char NEWKEY1[] = "!NEWKEY1!";
+    iax_peer_send_reliable(net, p, tx_ts, 7 /*TEXT*/, 0, (const uint8_t*)NEWKEY1, sizeof(NEWKEY1));
+    iax_peer_send_linklist(net, p);
 }
 
 // Pure-UDP RFC 1035 DNS A-record resolver (zero glibc NSS dependency for -static ARM builds!)
@@ -393,7 +498,7 @@ static int asl_resolve_host(const char* host, int port, struct sockaddr_in* out)
     if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
 
     // 1. Try local default gateway DNS first if /etc/resolv.conf only points to a blocked public DNS,
-    //    or try /etc/resolv.conf servers + default gateway + 1.1.1.1 + 8.8.8.8.
+    //    then /etc/resolv.conf servers, then Quad9 (9.9.9.9), Cloudflare (1.1.1.1), Google (8.8.8.8).
     char gw_ip[32] = "";
     int has_gw = (asl_get_default_gw(gw_ip, sizeof(gw_ip)) == 0);
     if (has_gw && asl_dns_query_a(host, gw_ip, &out->sin_addr) == 0) return 0;
@@ -409,6 +514,7 @@ static int asl_resolve_host(const char* host, int port, struct sockaddr_in* out)
         }
         fclose(f);
     }
+    if (asl_dns_query_a(host, "9.9.9.9", &out->sin_addr) == 0) return 0;
     if (asl_dns_query_a(host, "1.1.1.1", &out->sin_addr) == 0) return 0;
     if (asl_dns_query_a(host, "8.8.8.8", &out->sin_addr) == 0) return 0;
     return -1;
@@ -543,6 +649,7 @@ static int asl_resolve_srv(const char* qname, char* out_host, size_t host_sz, in
         }
         fclose(f);
     }
+    if (asl_dns_query_srv(qname, "9.9.9.9", out_host, host_sz, out_port) == 0) return 0;
     if (asl_dns_query_srv(qname, "1.1.1.1", out_host, host_sz, out_port) == 0) return 0;
     if (asl_dns_query_srv(qname, "8.8.8.8", out_host, host_sz, out_port) == 0) return 0;
     return -1;
@@ -788,11 +895,9 @@ static void allstar_net_set_local_key(AllstarNet* net, int keyed) {
         uint32_t ts = now_ms - p->ts_base_ms;
         if (keyed) {
             p->need_full_voice = 1; // Always lead each keyup with a Full Voice Frame!
-            iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
-                          ts, p->oseq++, p->iseq, 4 /*CONTROL*/, 12 /*AST_CONTROL_RADIO_KEY*/, NULL, 0);
+            iax_peer_send_reliable(net, p, ts, 4 /*CONTROL*/, 12 /*AST_CONTROL_RADIO_KEY*/, NULL, 0);
         } else {
-            iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
-                          ts, p->oseq++, p->iseq, 4 /*CONTROL*/, 13 /*AST_CONTROL_RADIO_UNKEY*/, NULL, 0);
+            iax_peer_send_reliable(net, p, ts, 4 /*CONTROL*/, 13 /*AST_CONTROL_RADIO_UNKEY*/, NULL, 0);
         }
     }
 }
@@ -819,15 +924,13 @@ static void allstar_net_send_audio(AllstarNet* net, const int16_t* pcm, int nsam
             if (!p->local_keyed) {
                 p->local_keyed = 1;
                 p->need_full_voice = 1;
-                iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
-                              ts32, p->oseq++, p->iseq, 4 /*CONTROL*/, 12 /*RADIO_KEY*/, NULL, 0);
+                iax_peer_send_reliable(net, p, ts32, 4 /*CONTROL*/, 12 /*RADIO_KEY*/, NULL, 0);
             }
             // RFC 5456: First voice frame (and every ~32s before 16-bit ts wraps) MUST be a Full Voice Frame!
             if (p->need_full_voice || (uint32_t)(now_ms - p->last_full_voice_ms) >= 32000U) {
                 p->need_full_voice    = 0;
                 p->last_full_voice_ms = now_ms;
-                iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
-                              ts32, p->oseq++, p->iseq, 2 /*VOICE*/, iax_encode_sub_fmt(fmt), wire, (size_t)wlen);
+                iax_peer_send_reliable(net, p, ts32, 2 /*VOICE*/, iax_encode_sub_fmt(fmt), wire, (size_t)wlen);
             } else {
                 // IAX2 Mini-Frame: 4-byte header (bit15=0, src_callno[14:0], ts[15:0]) + encoded payload
                 uint8_t pkt[4 + 360];
@@ -895,15 +998,21 @@ static void peer_push_pcm(AllstarPeer* p, uint32_t fmt, const uint8_t* payload, 
         if (av > max_abs) max_abs = av;
     }
     if (p->network == PEER_NET_ALLSTAR) {
-        // Gate out continuous silent keepalive mini-frames (0xFF/0x7F -> max_abs == 0) when
-        // remote is unkeyed, while keeping a 400 ms speech-activity hangover so soft syllables
-        // and word pauses mid-sentence are NEVER dropped (prevents 50 Hz choppy TX underruns!).
+        // In app_rpt !NEWKEY1! mode, the remote node does NOT send AST_CONTROL_RADIO_KEY before
+        // voice frames — the arrival of voice audio itself signals keyup, and RADIO_UNKEY signals
+        // unkey! Latch remote_ptt=1 on any real audio (max_abs >= 64) so quiet word pauses and
+        // voter switches are NEVER VOX-chopped, while still ignoring pure digital-zero keepalive
+        // silence (max_abs < 64) when unkeyed.
         uint32_t now_ms = asl_now_ms();
-        if (max_abs >= 128) {
-            p->speech_hang_until_ms = now_ms + 400U;
+        if (max_abs >= 64) {
+            p->remote_ptt = 1;
+            p->speech_hang_until_ms = now_ms + 2000U;
+        } else if (p->remote_ptt && !p->seen_radio_ctrl &&
+                   (int32_t)(p->speech_hang_until_ms - now_ms) <= 0) {
+            // Fallback for legacy non-app_rpt peers that never send RADIO_UNKEY
+            p->remote_ptt = 0;
         }
-        int in_speech_hang = ((int32_t)(p->speech_hang_until_ms - now_ms) > 0) ? 1 : 0;
-        if (!p->remote_ptt && !in_speech_hang) return;
+        if (!p->remote_ptt) return;
     }
     for (int i = 0; i < cnt; ++i) {
         int next_h = (p->rx_head + 1) % 4096;
@@ -957,6 +1066,7 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
         uint16_t dst_call = (uint16_t)(((buf[2] & 0x7F) << 8) | buf[3]);
         uint32_t ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
         uint8_t  oseq = buf[8];
+        uint8_t  rx_iseq = buf[9];
         uint8_t  ftype = buf[10];
         uint8_t  sub   = buf[11];
 
@@ -990,13 +1100,17 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
             net->iax_registered = 0;
             snprintf(net->iax_reg_status, sizeof(net->iax_reg_status), "Registration rejected (check Node # / password)");
         } else {
-            // Match active peer for CALLTOKEN/ACCEPT/AUTHREQ/REJECT/ANSWER/KEY/UNKEY/PING/LAGRQ/HANGUP/TEXT/VOICE
+            // Match active peer for CALLTOKEN/ACCEPT/AUTHREQ/REJECT/ANSWER/KEY/UNKEY/PING/LAGRQ/VNAK/HANGUP/TEXT/VOICE.
+            // Strict dst_call match prevents a delayed/retransmitted HANGUP from a previous call to the same node
+            // from tearing down a freshly opened call on the same IP:port!
             int matched = 0;
             for (int i = 0; i < ASL_MAX_PEERS; ++i) {
                 AllstarPeer* p = &net->peers[i];
                 if (!p->active || p->network != PEER_NET_ALLSTAR) continue;
-                if (dst_call == p->local_callno ||
-                    (p->addr.sin_addr.s_addr == src.sin_addr.s_addr && p->addr.sin_port == src.sin_port)) {
+                int match_calltoken = (!p->established && dst_call == 0 && ftype == 6 && sub == 40 &&
+                                       p->addr.sin_addr.s_addr == src.sin_addr.s_addr &&
+                                       p->addr.sin_port == src.sin_port);
+                if (dst_call == p->local_callno || match_calltoken) {
                     matched = 1;
                     p->last_rx_at = now;
 
@@ -1018,6 +1132,7 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                             p->oseq = 0;
                             p->iseq = 0;
                             p->remote_callno = 0;
+                            memset(p->txq, 0, sizeof(p->txq));
                             p->new_sent_ms = asl_now_ms();
                             p->new_retries = 0;
                             uint8_t ies[360];
@@ -1029,12 +1144,36 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                         break;
                     }
 
-                    // Normal call-associated full frame: update remote_callno & iseq (except for ACK itself)
+                    // Normal call-associated full frame: update remote_callno & ACK our queued outgoing frames
                     p->remote_callno = src_call;
-                    int is_ack = (ftype == 6 && sub == 4);
-                    if (!is_ack) {
-                        p->iseq = (uint8_t)(oseq + 1);
+                    iax_peer_ack_up_to(p, rx_iseq);
+
+                    // RFC 5456 §7.1: ACK(4), INVAL(10), VNAK(18), TXCNT(25), TXACC(26) do NOT consume iseq and are NOT ACKed
+                    int no_seq = (ftype == 6 && (sub == 4 || sub == 10 || sub == 18 || sub == 25 || sub == 26));
+                    if (ftype == 6 && sub == 18 /*VNAK*/) {
+                        fprintf(stderr, "allstar: IAX2 VNAK from node %s (peer wants oseq=%u, our oseq=%u) -> retransmitting\n",
+                                p->node, (unsigned)rx_iseq, (unsigned)p->oseq);
+                        iax_peer_retransmit_from(net, p, rx_iseq);
+                        break;
                     }
+                    if (no_seq) {
+                        break;
+                    }
+
+                    // Strict RFC 5456 sequence check: never rewind iseq on retransmitted duplicates,
+                    // and send VNAK on out-of-order gaps so the peer retransmits the missing frame!
+                    int8_t seq_diff = (int8_t)(oseq - p->iseq);
+                    if (seq_diff < 0) {
+                        // Retransmitted / duplicate full frame: re-ACK with our current iseq & skip re-processing
+                        iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 4 /*ACK*/, NULL, 0);
+                        break;
+                    }
+                    if (seq_diff > 0) {
+                        // Missing earlier full frame: request retransmit via VNAK without advancing iseq
+                        iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 18 /*VNAK*/, NULL, 0);
+                        break;
+                    }
+                    p->iseq = (uint8_t)(p->iseq + 1);
 
                     if (ftype == 6 && sub == 7 /*ACCEPT*/) {
                         uint32_t acc_fmt = 0, acc_cap = 0;
@@ -1051,6 +1190,7 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                             off += 2 + ilen;
                         }
                         p->established = 1;
+                        p->last_link_tx_at = now;
                         net->last_link_alert[0] = '\0';
                         if (asl_codec_is_supported(acc_fmt)) {
                             p->codec_fmt = acc_fmt;
@@ -1095,7 +1235,7 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                         asl_md5_hex((const uint8_t*)combo, strlen(combo), md5hex);
                         uint8_t ies[64];
                         size_t len = iax_add_ie(ies, 0, sizeof(ies), 0x10, md5hex, 32);
-                        iax_send_full(net, &src, p->local_callno, src_call, ts + 10, p->oseq++, p->iseq, 6, 9 /*AUTHREP*/, ies, len);
+                        iax_peer_send_reliable(net, p, ts + 10, 6, 9 /*AUTHREP*/, ies, len);
                     } else if (ftype == 6 && sub == 6 /*REJECT*/) {
                         char cause[64] = "rejected";
                         uint8_t causecode = 0;
@@ -1120,19 +1260,23 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                         asl_codec_ctx_destroy(&p->codec_ctx);
                         p->active = 0;
                     } else if (ftype == 6 && sub == 2 /*PING*/) {
-                        iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq++, p->iseq, 6, 3 /*PONG*/, NULL, 0);
+                        iax_peer_send_reliable(net, p, ts, 6, 3 /*PONG*/, NULL, 0);
                     } else if (ftype == 6 && sub == 11 /*LAGRQ*/) {
-                        iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq++, p->iseq, 6, 12 /*LAGRP*/, NULL, 0);
+                        iax_peer_send_reliable(net, p, ts, 6, 12 /*LAGRP*/, NULL, 0);
                     } else if (ftype == 6 && sub == 5 /*HANGUP*/) {
                         char cause[64] = "";
+                        uint8_t causecode = 0;
                         for (ssize_t off = 12; off + 2 <= n; ) {
                             uint8_t ie = buf[off], ilen = buf[off + 1];
                             if (off + 2 + ilen > n) break;
                             if (ie == 0x16 && ilen < sizeof(cause)) { memcpy(cause, buf + off + 2, ilen); cause[ilen] = '\0'; }
+                            if (ie == 0x2A && ilen == 1) { causecode = buf[off + 2]; }
                             off += 2 + ilen;
                         }
                         iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 4 /*ACK*/, NULL, 0);
-                        fprintf(stderr, "allstar: IAX2 HANGUP from node %s (%s)\n", p->node, cause[0] ? cause : "normal");
+                        fprintf(stderr, "allstar: IAX2 HANGUP from node %s (%s, code=%u, dur=%lds, oseq=%u, iseq=%u)\n",
+                                p->node, cause[0] ? cause : "normal", (unsigned)causecode,
+                                (long)(now - p->connected_at), (unsigned)p->oseq, (unsigned)p->iseq);
                         asl_codec_ctx_destroy(&p->codec_ctx);
                         p->active = 0;
                     } else if (ftype == 4 /*CONTROL*/) {
@@ -1141,14 +1285,7 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                         if (sub == 4 /*AST_CONTROL_ANSWER*/) {
                             p->established = 1;
                             fprintf(stderr, "allstar: IAX2 ANSWER from node %s — link LIVE!\n", p->node);
-                            if (!p->sent_link_text && c->allstar_node[0]) {
-                                p->sent_link_text = 1;
-                                char ltxt[32];
-                                int lt = snprintf(ltxt, sizeof(ltxt), "L %c%s", p->monitor_only ? 'R' : 'T', c->allstar_node);
-                                uint32_t tx_ts = asl_now_ms() - p->ts_base_ms;
-                                iax_send_full(net, &src, p->local_callno, src_call, tx_ts,
-                                              p->oseq++, p->iseq, 7 /*TEXT*/, 0, (const uint8_t*)ltxt, (size_t)lt);
-                            }
+                            iax_peer_send_app_rpt_hello(net, p);
                         } else if (sub == 12 /*AST_CONTROL_RADIO_KEY*/) {
                             p->seen_radio_ctrl = 1;
                             p->remote_ptt = 1;
@@ -1163,8 +1300,22 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                             fprintf(stderr, "allstar: remote RADIO_UNKEY from node %s\n", p->node);
                         }
                     } else if (ftype == 7 /*TEXT*/) {
-                        // ACK app_rpt TEXT telemetry ("!NEWKEY1!", "L ...", etc.)
+                        // ACK app_rpt TEXT telemetry ("!NEWKEY1!", "!NEWKEY!", "L ...", "!!DISCONNECT!!", etc.)
                         iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 4 /*ACK*/, NULL, 0);
+                        if (n > 12) {
+                            char tmsg[128];
+                            size_t tl = (size_t)(n - 12);
+                            if (tl >= sizeof(tmsg)) tl = sizeof(tmsg) - 1;
+                            memcpy(tmsg, buf + 12, tl);
+                            tmsg[tl] = '\0';
+                            if (strcmp(tmsg, "!NEWKEY!") == 0) {
+                                static const char NEWKEY[] = "!NEWKEY!";
+                                uint32_t tx_ts = asl_now_ms() - p->ts_base_ms;
+                                iax_peer_send_reliable(net, p, tx_ts, 7 /*TEXT*/, 0, (const uint8_t*)NEWKEY, sizeof(NEWKEY));
+                            } else if (strcmp(tmsg, "!!DISCONNECT!!") == 0) {
+                                fprintf(stderr, "allstar: remote TEXT !!DISCONNECT!! from node %s\n", p->node);
+                            }
+                        }
                     } else if (ftype == 2 /*VOICE*/ && n > 12) {
                         uint32_t vfmt = iax_decode_sub_fmt(sub);
                         p->established = 1;
@@ -1184,8 +1335,8 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                             asl_set_codec_warn(net, p, wmsg);
                         }
                         iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 4 /*ACK*/, NULL, 0);
-                    } else if (!is_ack) {
-                        // ACK any other unknown full frame so Asterisk never drops the call on retransmit!
+                    } else {
+                        // ACK any other unknown reliable full frame so Asterisk never drops the call on retransmit!
                         iax_send_full(net, &src, p->local_callno, src_call, ts, p->oseq, p->iseq, 6, 4 /*ACK*/, NULL, 0);
                     }
                     break;
@@ -1280,17 +1431,11 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
                         uint8_t ies[32];
                         uint32_t fmt_be = htonl(chosen_fmt);
                         size_t len = iax_add_ie(ies, 0, sizeof(ies), 0x09, &fmt_be, 4);
-                        iax_send_full(net, &src, p->local_callno, src_call, 10, p->oseq++, p->iseq, 6, 7 /*ACCEPT*/, ies, len);
+                        iax_peer_send_reliable(net, p, 10, 6, 7 /*ACCEPT*/, ies, len);
                         // 2. IAX2 CONTROL ANSWER (4)
-                        iax_send_full(net, &src, p->local_callno, src_call, 20, p->oseq++, p->iseq, 4, 4 /*ANSWER*/, NULL, 0);
-                        // 3. app_rpt link telemetry TEXT ("L T<my_node>")
-                        if (c->allstar_node[0]) {
-                            p->sent_link_text = 1;
-                            char ltxt[32];
-                            int lt = snprintf(ltxt, sizeof(ltxt), "L T%s", c->allstar_node);
-                            iax_send_full(net, &src, p->local_callno, src_call, 30, p->oseq++, p->iseq, 7 /*TEXT*/, 0,
-                                          (const uint8_t*)ltxt, (size_t)lt);
-                        }
+                        iax_peer_send_reliable(net, p, 20, 4, 4 /*ANSWER*/, NULL, 0);
+                        // 3. app_rpt "!NEWKEY1!" handshake + initial "L ..." link telemetry
+                        iax_peer_send_app_rpt_hello(net, p);
                         fprintf(stderr, "allstar: INBOUND IAX2 NEW from node %s (%s:%u) -> ACCEPTED (%s %d kbps, lcall=%u rcall=%u)\n",
                                 p->node, ip_s, (unsigned)ntohs(src.sin_port),
                                 asl_codec_name(chosen_fmt), asl_codec_kbps(chosen_fmt),
@@ -1339,10 +1484,36 @@ static void allstar_net_poll(AllstarNet* net, const AllstarConfig* c) {
             asl_set_codec_warn(net, p, wmsg);
         }
         if (!p->established || !p->remote_callno) continue;
+
+        // Retransmit any unACKed reliable outgoing Full Frames (RFC 5456 backoff: 1s, 2s, 4s, 4s)
+        for (int k = 0; k < ASL_IAX_TXQ_SIZE; ++k) {
+            IaxTxFrame* f = &p->txq[k];
+            if (!f->active) continue;
+            uint32_t wait_ms = (f->retries == 0) ? 1000U : (f->retries == 1 ? 2000U : 4000U);
+            if ((uint32_t)(now_ms - f->sent_ms) >= wait_ms) {
+                if (f->retries < 4) {
+                    f->retries++;
+                    f->sent_ms = now_ms;
+                    iax_send_full_ex(net, &p->addr, p->local_callno, p->remote_callno, f->ts,
+                                     f->oseq, p->iseq, f->ftype, f->sub,
+                                     f->plen ? f->payload : NULL, f->plen, 1);
+                } else {
+                    f->active = 0;
+                }
+            }
+        }
+
+        // Send app_rpt "!NEWKEY1!" + periodic "L ..." link telemetry every 15 s
+        // (satisfies HamVoIP / app_rpt 46-second "No link messages" watchdog!)
+        if (!p->sent_link_text && (now - p->connected_at) >= 2) {
+            iax_peer_send_app_rpt_hello(net, p);
+        } else if (p->sent_link_text && (now - p->last_link_tx_at) >= 15) {
+            iax_peer_send_linklist(net, p);
+        }
+
         if (now - p->last_ping_at >= 20) {
             p->last_ping_at = now;
-            iax_send_full(net, &p->addr, p->local_callno, p->remote_callno,
-                          now_ms - p->ts_base_ms, p->oseq++, p->iseq, 6, 2 /*PING*/, NULL, 0);
+            iax_peer_send_reliable(net, p, now_ms - p->ts_base_ms, 6, 2 /*PING*/, NULL, 0);
         }
     }
 
