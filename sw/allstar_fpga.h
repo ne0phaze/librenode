@@ -366,6 +366,7 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
 
         double trim = 1.0 + (c->ppm_trim * 1e-6);
         long long if_off_hz = use_low_if ? 192000LL : 0LL;
+        // ADI AD9361 analytic I/Q: f_rf = f_lo + f_bb, so +192 kHz FPGA Low-IF needs LO = f_rf - 192 kHz
         long long rx_hz = llround(c->rx_freq_mhz * 1e6 * trim) - if_off_hz;
         long long tx_hz = llround(c->tx_freq_mhz * 1e6 * trim) - if_off_hz;
         snprintf(buf, sizeof(buf), "%lld", rx_hz);
@@ -405,8 +406,8 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     if (c->tx_dcs_code > 0)    ctrl |= (1U << 10);
     if (c->dcs_invert)   ctrl |= (1U << 11);
     if (c->rev_burst_en) ctrl |= (1U << 12);
-    if (c->dtmf_en)      ctrl |= (1U << 13);
-    if (c->dtmf_mute_audio) ctrl |= (1U << 14);
+    // Keep FPGA raw-discriminator DTMF (bit 13/14) disabled: daemon runs post-DSP
+    // ITU-T Q.24 Goertzel DTMF after 750 us de-emphasis & 8th-order 305 Hz PL strip!
     if (c->rx_port == 2) ctrl |= (1U << 15);
     if (c->tx_port == 2) ctrl |= (1U << 16);
     ctrl |= (cor_mode << 18);

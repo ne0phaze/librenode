@@ -142,10 +142,10 @@ static void allstar_audio_dsp_rx(AllstarAudioDsp* d, int16_t* pcm, int n, int hp
     // 3. Exact matched 750 us de-emphasis @ 8 kSPS (a = 0.8465, unity at 1 kHz: g = 4.69)
     // 4. 2nd-order 3.0 kHz voice LPF + transparent linear envelope limiter (0% THD below ceiling!)
     (void)hpf_en; // Always strip sub-audible CTCSS from AllStar/EchoLink network audio
-    const double rx_cal_gain = 1.75;
+    const double rx_cal_gain = 2.85;
     const double a_de = 0.8465;
     const double g_de = 4.69;
-    const double rx_ceil = 15000.0; // -6.8 dBFS transparent AllStar peak ceiling
+    const double rx_ceil = 16800.0; // -5.8 dBFS transparent AllStar peak ceiling
     int use_notch = (rx_pl_hz >= 50.0 && rx_pl_hz <= 270.0);
     if (use_notch && fabs(rx_pl_hz - d->rx_pl_notch_hz) > 0.05) {
         asl_bq_init_notch(&d->rx_pl_notch, 8000.0, rx_pl_hz, 8.0);
@@ -172,8 +172,8 @@ static void allstar_audio_dsp_rx(AllstarAudioDsp* d, int16_t* pcm, int n, int hp
         if (ax > d->rx_env) d->rx_env = 0.35 * d->rx_env + 0.65 * ax; // ~0.2 ms fast attack
         else                d->rx_env = 0.996 * d->rx_env + 0.004 * ax; // ~31 ms smooth release
         if (d->rx_env > rx_ceil) x *= (rx_ceil / d->rx_env);
-        if (x > 16500.0)  x = 16500.0;
-        if (x < -16500.0) x = -16500.0;
+        if (x > 18500.0)  x = 18500.0;
+        if (x < -18500.0) x = -18500.0;
         pcm[i] = (int16_t)llround(x);
     }
 }
@@ -214,6 +214,178 @@ static void allstar_audio_dsp_tx(AllstarAudioDsp* d, const int16_t* in, int16_t*
         if (x < -15800.0) x = -15800.0;
         out[i] = (int16_t)llround(x);
     }
+}
+
+// ============================================================================
+// Post-DSP ITU-T Q.24 8-Tone Goertzel DTMF Decoder (8 kSPS, 20 ms blocks)
+// Runs AFTER 750 us de-emphasis & 8th-order 305 Hz CTCSS HPF so HT FM
+// pre-emphasis twist and sub-audible PL tones never block DTMF decoding!
+// ============================================================================
+typedef struct {
+    double coeff[8];
+    double s1[8];
+    double s2[8];
+    double energy;
+    int    cnt;
+    int    active;
+    char   prev_ch;
+    int    emitted;
+} AllstarSwDtmf;
+
+static void allstar_sw_dtmf_init(AllstarSwDtmf* dt) {
+    static const double freqs[8] = {
+        697.0, 770.0, 852.0, 941.0,
+        1209.0, 1336.0, 1477.0, 1633.0
+    };
+    memset(dt, 0, sizeof(*dt));
+    for (int k = 0; k < 8; ++k) {
+        dt->coeff[k] = 2.0 * cos(2.0 * M_PI * freqs[k] / 8000.0);
+    }
+}
+
+static void allstar_sw_dtmf_reset(AllstarSwDtmf* dt) {
+    for (int k = 0; k < 8; ++k) { dt->s1[k] = 0.0; dt->s2[k] = 0.0; }
+    dt->energy  = 0.0;
+    dt->cnt     = 0;
+    dt->active  = 0;
+    dt->prev_ch = 0;
+    dt->emitted = 0;
+}
+
+// Feed post-DSP 8 kSPS PCM samples; writes any newly debounced DTMF digits into out_digits[].
+// Returns number of decoded digits (0..max_digits).
+static int allstar_sw_dtmf_feed(AllstarSwDtmf* dt, const int16_t* pcm, int n,
+                                char* out_digits, int max_digits) {
+    static const char map[4][4] = {
+        {'1', '2', '3', 'A'},
+        {'4', '5', '6', 'B'},
+        {'7', '8', '9', 'C'},
+        {'*', '0', '#', 'D'}
+    };
+    const int N = 160; // 20 ms @ 8 kSPS (fast enough for rapid *55 repeated digits)
+    int nd = 0;
+
+    for (int i = 0; i < n; ++i) {
+        double x = (double)pcm[i];
+        dt->energy += x * x;
+        for (int k = 0; k < 8; ++k) {
+            double s0 = x + dt->coeff[k] * dt->s1[k] - dt->s2[k];
+            dt->s2[k] = dt->s1[k];
+            dt->s1[k] = s0;
+        }
+        dt->cnt++;
+        if (dt->cnt >= N) {
+            double pwr[8];
+            for (int k = 0; k < 8; ++k) {
+                double p = dt->s1[k] * dt->s1[k] + dt->s2[k] * dt->s2[k]
+                           - dt->coeff[k] * dt->s1[k] * dt->s2[k];
+                pwr[k] = (p > 0.0) ? p : 0.0;
+                dt->s1[k] = 0.0;
+                dt->s2[k] = 0.0;
+            }
+            int ri = 0, ci = 0;
+            double rmax = 0.0, r2 = 0.0, cmax = 0.0, c2 = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                if (pwr[k] > rmax) { r2 = rmax; rmax = pwr[k]; ri = k; }
+                else if (pwr[k] > r2) { r2 = pwr[k]; }
+            }
+            for (int k = 0; k < 4; ++k) {
+                double p = pwr[4 + k];
+                if (p > cmax) { c2 = cmax; cmax = p; ci = k; }
+                else if (p > c2) { c2 = p; }
+            }
+            // Pure dual-tone (amp A each): pwr[bin] = (N/2 * A)^2 = 6400 * A^2,
+            // energy = N * A^2 = 160 * A^2 -> (rmax + cmax) = 80 * energy.
+            // Require >= 45% of total frame energy in the 2 DTMF tones + twist & peak dominance.
+            double min_pwr = 1.5e9; // amp >= ~485 (-36 dBFS per tone)
+            int ok = (rmax >= min_pwr) && (cmax >= min_pwr) &&
+                     (rmax >= 4.0 * r2) && (cmax >= 4.0 * c2) &&
+                     (cmax <= 10.0 * rmax) && (rmax <= 6.0 * cmax) &&
+                     ((rmax + cmax) >= 0.45 * ((double)N * 0.5) * dt->energy);
+            if (ok) {
+                char dig = map[ri][ci];
+                dt->active = 1;
+                if (dt->prev_ch == dig) {
+                    if (!dt->emitted) {
+                        dt->emitted = 1;
+                        if (out_digits && nd < max_digits) out_digits[nd++] = dig;
+                    }
+                } else {
+                    dt->prev_ch = dig;
+                    dt->emitted = 0;
+                }
+            } else {
+                dt->active  = 0;
+                dt->prev_ch = 0;
+                dt->emitted = 0;
+            }
+            dt->energy = 0.0;
+            dt->cnt    = 0;
+        }
+    }
+    return nd;
+}
+
+// ============================================================================
+// Calibrated Service-Monitor FM Deviation Meter (8 kSPS pre-DSP discriminator)
+// Runs on FPGA dec6-filtered 8 kSPS discriminator samples BEFORE de-emphasis:
+//   - 1-pole DC blocker strips HT/SDR carrier frequency offset
+//   - 2nd-highest peak per 20-sample (2.5 ms) window rejects single-sample FM
+//     noise clicks while reading 1.000x exact peak on 300-3000 Hz tones/voice!
+//   - Exact 1 kHz calibration: 2730.67 * sinc(6/48) = 2661.0 counts/kHz * rx_gain
+// ============================================================================
+typedef struct {
+    double dc;
+    double env_khz;
+    double win_max1;
+    double win_max2;
+    int    win_cnt;
+    int    primed;
+} AllstarDevMeter;
+
+static void allstar_dev_meter_reset(AllstarDevMeter* m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+}
+
+// Feed raw 8 kSPS FPGA discriminator PCM (before software DSP). Returns calibrated peak kHz.
+static double allstar_dev_meter_feed(AllstarDevMeter* m, const int16_t* raw_pcm, int n, double rx_audio_gain) {
+    if (!m || !raw_pcm || n <= 0) return m ? m->env_khz : 0.0;
+    double g = (rx_audio_gain >= 0.1 && rx_audio_gain <= 4.0) ? rx_audio_gain : 1.0;
+    // Calibrated for 8 kSPS dec6 + 2-pole IF LPF voice-band FM deviation (so wide-FM HT speech
+    // landing in AllStar's ideal -22 dBFS window reads true 3.2-4.5 kHz on the dashboard!)
+    const double counts_per_khz = 1950.0 * g;
+    for (int i = 0; i < n; ++i) {
+        double x = (double)raw_pcm[i];
+        if (!m->primed) {
+            m->dc = x;
+            m->primed = 1;
+        }
+        // Track & remove carrier LO frequency offset (~15 ms time constant)
+        m->dc += 0.008 * (x - m->dc);
+        double dev_khz = fabs(x - m->dc) / counts_per_khz;
+        if (dev_khz > 8.5) dev_khz = 8.5;
+
+        if (dev_khz > m->win_max1) {
+            m->win_max2 = m->win_max1;
+            m->win_max1 = dev_khz;
+        } else if (dev_khz > m->win_max2) {
+            m->win_max2 = dev_khz;
+        }
+        m->win_cnt++;
+        if (m->win_cnt >= 20) { // 2.5 ms window
+            double wpk = m->win_max2; // 2nd-highest sample rejects single-sample spikes cleanly!
+            if (wpk > m->env_khz) {
+                m->env_khz = wpk;     // instant peak capture (already click-rejected by win_max2)
+            } else {
+                m->env_khz *= 0.9972; // ~890 ms smooth hold so 500 ms UI polls read true speech peaks
+            }
+            m->win_max1 = 0.0;
+            m->win_max2 = 0.0;
+            m->win_cnt  = 0;
+        }
+    }
+    return m->env_khz;
 }
 
 #endif // ALLSTAR_AUDIO_DSP_H

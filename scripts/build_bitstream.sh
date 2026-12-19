@@ -28,6 +28,10 @@ if [ -z "${VIVADO_BIN:-}" ] && ! command -v vivado >/dev/null 2>&1; then
     done
 fi
 [ -n "${VIVADO_BIN:-}" ] && export PATH="$VIVADO_BIN:$PATH"
+# Work around Vivado 2023.2 libXil_lmgr11/libudev glibc realloc crash on Ubuntu 24.04+
+if [ -f /lib/x86_64-linux-gnu/libudev.so.1 ] && [[ ":${LD_PRELOAD:-}:" != *":/lib/x86_64-linux-gnu/libudev.so.1:"* ]]; then
+    export LD_PRELOAD="/lib/x86_64-linux-gnu/libudev.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
 
 native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1"; fi; }
 

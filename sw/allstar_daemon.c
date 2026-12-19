@@ -51,6 +51,8 @@ typedef struct {
     AllstarConfig   cfg;
     AllstarFpga     fpga;
     AllstarAudioDsp adsp;
+    AllstarSwDtmf   sw_dtmf;
+    AllstarDevMeter dev_meter;
     AllstarNet      net;
     AllstarFpgaStatus hw_st;
 
@@ -447,26 +449,21 @@ static void* allstar_dsp_thread(void* arg) {
                           (int32_t)(d->rx_blank_until_ms - now_ms) > 0) ? 1 : 0;
         int eff_cor = rx_blanked ? 0 : d->hw_st.cor_active;
 
-        // 2. Drain Hardware DTMF FIFO from FPGA (discard while RX is blanked during our own TX)
+        // 2. Drain any Hardware/Sim DTMF FIFO (discard while RX is blanked during our own TX)
         char ch = 0;
         while (allstar_fpga_pop_dtmf(&d->fpga, &ch)) {
-            if (rx_blanked) continue;
+            if (rx_blanked || !d->cfg.dtmf_en) continue;
             if (d->dtmf_len < (int)sizeof(d->dtmf_buf) - 1) {
                 d->dtmf_buf[d->dtmf_len++] = ch;
                 d->dtmf_buf[d->dtmf_len]   = '\0';
             }
             d->dtmf_last_ts = now;
+            fprintf(stderr, "allstar: HW DTMF digit '%c' (buf='%s')\n", ch, d->dtmf_buf);
             if (ch == '#') {
                 allstar_exec_dtmf_locked(d, "rf_hw", d->dtmf_buf);
                 d->dtmf_len = 0;
                 d->dtmf_buf[0] = '\0';
             }
-        }
-        // Auto-execute buffered DTMF command when HT unkeys or 2s inter-digit timeout expires
-        if (!rx_blanked && d->dtmf_len > 0 && ((!eff_cor && d->prev_cor) || (now - d->dtmf_last_ts >= 2))) {
-            allstar_exec_dtmf_locked(d, "rf_hw", d->dtmf_buf);
-            d->dtmf_len = 0;
-            d->dtmf_buf[0] = '\0';
         }
 
         // Signal AllStarLink app_rpt RADIO_KEY (12) on local HT COR rising edge!
@@ -474,14 +471,33 @@ static void* allstar_dsp_thread(void* arg) {
             allstar_net_set_local_key(&d->net, 1);
         }
 
-        // 3. Drain FPGA RX Audio FIFO -> precision 8 kSPS biquad DSP -> AllStar/EchoLink or Parrot
+        // 3. Drain FPGA RX Audio FIFO -> calibrated dev meter -> precision 8 kSPS biquad DSP -> Post-DSP DTMF -> Net/Parrot
         int got = allstar_fpga_pop_rx_audio(&d->fpga, rx_pcm + rx_accum, 160 - rx_accum);
         if (eff_cor) {
-            if ((uint32_t)(now_ms - d->sql_open_since_ms) >= 350U && d->hw_st.peak_dev_khz > d->net_tx_max_dev) {
-                d->net_tx_max_dev = d->hw_st.peak_dev_khz;
-            }
             if (got > 0) {
+                if ((uint32_t)(now_ms - d->sql_open_since_ms) >= 120U) {
+                    double dkhz = allstar_dev_meter_feed(&d->dev_meter, rx_pcm + rx_accum, got, d->cfg.rx_audio_gain);
+                    if (dkhz > d->net_tx_max_dev) d->net_tx_max_dev = dkhz;
+                }
                 allstar_audio_dsp_rx(&d->adsp, rx_pcm + rx_accum, got, d->cfg.hpf_en, d->cfg.deemph_en, d->cfg.rx_ctcss_hz);
+                // Post-DSP ITU-T Q.24 Goertzel DTMF decoder (clean 750 us de-emphasized & PL-stripped audio!)
+                if (d->cfg.dtmf_en && !d->parrot_recording) {
+                    char sw_digs[8];
+                    int nd = allstar_sw_dtmf_feed(&d->sw_dtmf, rx_pcm + rx_accum, got, sw_digs, (int)sizeof(sw_digs));
+                    for (int k = 0; k < nd; ++k) {
+                        if (d->dtmf_len < (int)sizeof(d->dtmf_buf) - 1) {
+                            d->dtmf_buf[d->dtmf_len++] = sw_digs[k];
+                            d->dtmf_buf[d->dtmf_len]   = '\0';
+                        }
+                        d->dtmf_last_ts = now;
+                        fprintf(stderr, "allstar: RF DTMF digit '%c' (buf='%s')\n", sw_digs[k], d->dtmf_buf);
+                        if (sw_digs[k] == '#') {
+                            allstar_exec_dtmf_locked(d, "rf_dsp", d->dtmf_buf);
+                            d->dtmf_len = 0;
+                            d->dtmf_buf[0] = '\0';
+                        }
+                    }
+                }
                 if (d->parrot_armed) {
                     d->parrot_armed = 0;
                     d->parrot_recording = 1;
@@ -495,6 +511,9 @@ static void* allstar_dsp_thread(void* arg) {
                         d->parrot_len += cp;
                     }
                 } else {
+                    if (d->cfg.dtmf_mute_audio && (d->sw_dtmf.active || d->dtmf_len > 0)) {
+                        memset(rx_pcm + rx_accum, 0, (size_t)got * sizeof(int16_t));
+                    }
                     rx_accum += got;
                     if (rx_accum >= 160) {
                         for (int k = 0; k < 160; ++k) {
@@ -512,8 +531,19 @@ static void* allstar_dsp_thread(void* arg) {
                 }
             }
         } else {
-            if (rx_accum > 0 || d->prev_cor) allstar_audio_dsp_reset_rx(&d->adsp);
+            if (rx_accum > 0 || d->prev_cor) {
+                allstar_audio_dsp_reset_rx(&d->adsp);
+                allstar_sw_dtmf_reset(&d->sw_dtmf);
+                allstar_dev_meter_reset(&d->dev_meter);
+            }
             rx_accum = 0;
+        }
+
+        // Auto-execute buffered DTMF command when HT unkeys or 2s inter-digit timeout expires
+        if (!rx_blanked && d->dtmf_len > 0 && ((!eff_cor && d->prev_cor) || (now - d->dtmf_last_ts >= 2))) {
+            allstar_exec_dtmf_locked(d, "rf_dsp", d->dtmf_buf);
+            d->dtmf_len = 0;
+            d->dtmf_buf[0] = '\0';
         }
 
         // Detect HT unkey (COR falling edge, never triggered by our own TX!)
@@ -561,7 +591,7 @@ static void* allstar_dsp_thread(void* arg) {
             } else if (d->parrot_recording) {
                 d->parrot_recording = 0;
                 d->parrot_len       = 0;
-            } else if (d->cfg.courtesy_en) {
+            } else if (d->cfg.courtesy_en && !d->parrot_armed && !d->fpga.ptt_state) {
                 d->courtesy_pending = 1;
                 d->courtesy_due_ms  = now_ms + 120;
             }
@@ -953,13 +983,14 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         asl_audio_dbfs, asl_audio_dir,
         d->hw_st.cor_active ? "true" : "false",
         d->hw_st.sql_open ? "true" : "false", d->hw_st.ctcss_lock ? "true" : "false",
-        d->hw_st.dcs_lock ? "true" : "false", d->hw_st.dtmf_active ? "true" : "false",
+        d->hw_st.dcs_lock ? "true" : "false", (d->hw_st.dtmf_active || d->sw_dtmf.active) ? "true" : "false",
         d->hw_st.cw_busy ? "true" : "false", d->hw_st.beep_busy ? "true" : "false",
         d->tot_tripped ? "true" : "false", (d->parrot_armed || d->parrot_recording) ? "true" : "false",
         d->test_carrier_active ? "true" : "false", tx_el, eff_tot,
         d->hw_st.rssi_raw, d->hw_st.rssi_dbm, d->hw_st.noise_raw,
-        (d->hw_st.sql_open && (!d->hw_st.ptt_active || fabs(d->cfg.rx_freq_mhz - d->cfg.tx_freq_mhz) >= 0.5) &&
-         (uint32_t)(now_ms_st - d->sql_open_since_ms) >= 350U) ? d->hw_st.peak_dev_khz : 0.0,
+        (d->hw_st.cor_active && !d->hw_st.ptt_active &&
+         (uint32_t)(now_ms_st - d->sql_open_since_ms) >= 120U)
+            ? (d->fpga.sim_mode ? d->hw_st.peak_dev_khz : d->dev_meter.env_khz) : 0.0,
         d->hw_st.rx_fifo_lvl, d->hw_st.tx_fifo_lvl, d->hw_st.tx_underruns,
         active_codec_str, asl_codec_kbps(active_fmt), e_cwarn, e_lalert,
         d->cfg.allstar_enabled ? "true" : "false", e_node, e_cs,
@@ -2094,6 +2125,7 @@ int main(int argc, char** argv) {
 
     allstar_config_load(&g_asl.cfg);
     allstar_audio_dsp_init(&g_asl.adsp);
+    allstar_sw_dtmf_init(&g_asl.sw_dtmf);
     (void)allstar_fpga_open(&g_asl.fpga, fpga_base, force_sim);
     allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
     allstar_net_init_ex(&g_asl.net, &g_asl.cfg, g_asl.fpga.sim_mode);

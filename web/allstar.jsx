@@ -629,29 +629,6 @@ function AllstarRfPage({ isAdmin }) {
     }
   }, [cfg]);
 
-  const loadProxies = async () => {
-    try {
-      const r = await fetch(aslApiBase() + "/api/allstar/echolink/proxies", { cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false) });
-      const j = await r.json().catch(() => ({}));
-      if (j && j.ok) {
-        setElProxies(j.proxies || []);
-        setElProxyTotal(j.total_ready || 0);
-      }
-    } catch (e) {}
-  };
-
-  const scanProxies = async () => {
-    setScanBusy(true); setShowProxies(true);
-    try {
-      await fetch(aslApiBase() + "/api/allstar/echolink/scan_proxies", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
-      setTimeout(() => { loadProxies(); setScanBusy(false); }, 2500);
-    } catch (e) { setScanBusy(false); }
-  };
-
-  useAslE(() => {
-    if (showProxies) loadProxies();
-  }, [showProxies]);
-
   if (!form) {
     return <div className="page"><Card title="RF &amp; Audio Configuration" className="span-12"><div className="dim">Loading AllStar RF configuration...</div></Card></div>;
   }

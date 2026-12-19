@@ -37,8 +37,8 @@ sim/librenode_daemon: sw/allstar_daemon.c $(ALLSTAR_HDRS) $(GSM_HOST_OBJS)
 sw/librenode_daemon_arm: sw/allstar_daemon.c $(ALLSTAR_HDRS) $(GSM_ARM_OBJS)
 	$(ARM_CC) -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -static $(CFLAGS) -I$(GSM_DIR)/inc sw/allstar_daemon.c $(GSM_ARM_OBJS) -lm -pthread -o $@
 
-sim/test_allstar_codecs: sim/test_allstar_codecs.c sw/allstar_codecs.h sw/allstar_crypto.h $(GSM_HOST_OBJS)
-	$(CC) $(CFLAGS) -I$(GSM_DIR)/inc sim/test_allstar_codecs.c $(GSM_HOST_OBJS) -lm -o $@
+sim/test_allstar_codecs: sim/test_allstar_codecs.c sw/allstar_codecs.h sw/allstar_crypto.h sw/allstar_audio_dsp.h $(GSM_HOST_OBJS)
+	$(CC) $(CFLAGS) -Wno-unused-function -I$(GSM_DIR)/inc sim/test_allstar_codecs.c $(GSM_HOST_OBJS) -lm -o $@
 
 sim/test_echolink: sim/test_echolink.c $(ALLSTAR_HDRS) $(GSM_HOST_OBJS)
 	$(CC) $(CFLAGS) -Wno-unused-function -I$(GSM_DIR)/inc sim/test_echolink.c $(GSM_HOST_OBJS) -lm -pthread -o $@

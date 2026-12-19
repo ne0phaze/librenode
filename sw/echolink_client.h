@@ -47,6 +47,10 @@
 #include <time.h>
 #include <unistd.h>
 
+// Forward declarations for pure-UDP RFC 1035 DNS helpers defined in allstar_net.h
+static int asl_get_default_gw(char* out, size_t sz);
+static int asl_dns_skip_name(const uint8_t* resp, size_t rn, size_t off, size_t* next_off);
+
 // EchoLink Proxy Protocol message types (TCP:8100)
 enum {
     ELP_TCP_OPEN    = 1,
@@ -79,13 +83,14 @@ typedef struct {
     char     name[32];
     char     host[64];
     uint16_t port;
+    uint32_t ip_net;       // cached resolved IPv4 (network byte order), 0 if unresolved
     int      ready;
     int      allows_link;  // 1 unless comment says "no -L" / "no -R" / "users only"
     int      unrestricted; // 1 if "no restrictions" / "no timeout" / "open to all"
     int      load_used;    // parsed from [used/max], e.g. [11/30]
     int      load_max;
     int      load_pct;     // 0..100
-    int      rtt_ms;       // -1 = unprobed, >=0 = verified TCP+nonce RTT in ms
+    int      rtt_ms;       // -1 = unprobed, >=0 = verified TCP connect RTT in ms
     int      score;        // lower is better (rtt_ms + congestion penalty)
     time_t   bad_until;    // > now when temporarily blacklisted after failure
     char     fail_reason[32];
@@ -141,6 +146,11 @@ typedef struct {
     // Active EchoLink Proxy TCP socket (owned by worker thread for reads; tx_lock for writes)
     int             proxy_fd;
     uint32_t        proxy_fail_idx;
+    uint32_t        active_proxy_ip_net;
+    uint32_t        last_dir_ip_net;
+    char            logged_cs[24];
+    char            logged_pw[128];
+    char            logged_loc[64];
 
     // Inbound proxied UDP packet ring queue (worker -> DSP/net poll thread)
     ElUdpPkt        rx_q[EL_UDP_Q_CAP];
@@ -599,14 +609,151 @@ static int el_lookup_own_node_http(EchoLinkClient* el, const char* callsign, cha
     return el_parse_node_lookup_html(html, callsign, out_node, out_sz);
 }
 
-// Parallel non-blocking TCP RTT + 8-byte nonce interrogation across diverse Ready proxies!
-// Picks lowest-ping, least-congested, dedicated (single-user) verified-live proxies in <=1.8s total.
+// Parallel pure-UDP RFC 1035 batch A-record resolver (resolves up to 32 proxy DNS hostnames in ~50-250 ms)
+static void el_dns_batch_resolve(ElProxyInfo* list, const int* pick, int npick) {
+    if (!list || !pick || npick <= 0) return;
+    int need = 0;
+    for (int k = 0; k < npick; ++k) {
+        struct in_addr ina;
+        if (inet_pton(AF_INET, list[pick[k]].host, &ina) == 1) {
+            list[pick[k]].ip_net = ina.s_addr;
+        } else if (list[pick[k]].ip_net == 0) {
+            need++;
+        }
+    }
+    if (!need) return;
+
+    // Gather up to 2 DNS servers (default gateway + /etc/resolv.conf + 1.1.1.1 fallback)
+    char ns_list[3][40];
+    int n_ns = 0;
+    char gw_ip[32] = "";
+    if (asl_get_default_gw(gw_ip, sizeof(gw_ip)) == 0 && gw_ip[0]) {
+        snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "%.39s", gw_ip);
+    }
+    FILE* f = fopen("/etc/resolv.conf", "r");
+    if (f) {
+        char line[128], ns[40];
+        while (n_ns < 2 && fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "nameserver %39s", ns) == 1) {
+                int dup = 0;
+                for (int j = 0; j < n_ns; ++j) if (strcmp(ns_list[j], ns) == 0) dup = 1;
+                if (!dup) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "%.39s", ns);
+            }
+        }
+        fclose(f);
+    }
+    if (n_ns == 0) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "1.1.1.1");
+    if (n_ns < 2 && strcmp(ns_list[0], "1.1.1.1") != 0) snprintf(ns_list[n_ns++], sizeof(ns_list[0]), "1.1.1.1");
+
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(s, F_SETFL, fl | O_NONBLOCK);
+
+    for (int k = 0; k < npick; ++k) {
+        if (list[pick[k]].ip_net != 0) continue;
+        const char* host = list[pick[k]].host;
+        uint8_t q[256];
+        memset(q, 0, sizeof(q));
+        uint16_t tid = (uint16_t)(0x4C00U | (unsigned)(k & 0xFF));
+        q[0] = (uint8_t)(tid >> 8); q[1] = (uint8_t)(tid & 0xFF);
+        q[2] = 0x01; q[5] = 0x01; // RD=1, QDCOUNT=1
+        size_t pos = 12;
+        const char* p = host;
+        int valid = 1;
+        while (*p && pos + 66 < sizeof(q)) {
+            const char* dot = strchr(p, '.');
+            size_t len = dot ? (size_t)(dot - p) : strlen(p);
+            if (len == 0 || len > 63) { valid = 0; break; }
+            q[pos++] = (uint8_t)len;
+            memcpy(q + pos, p, len);
+            pos += len;
+            if (!dot) break;
+            p = dot + 1;
+        }
+        if (!valid || pos + 6 > sizeof(q)) continue;
+        q[pos++] = 0x00;
+        q[pos++] = 0x00; q[pos++] = 0x01; // QTYPE=A
+        q[pos++] = 0x00; q[pos++] = 0x01; // QCLASS=IN
+
+        for (int j = 0; j < n_ns; ++j) {
+            struct sockaddr_in d;
+            memset(&d, 0, sizeof(d));
+            d.sin_family = AF_INET;
+            d.sin_port = htons(53);
+            if (inet_pton(AF_INET, ns_list[j], &d.sin_addr) == 1) {
+                (void)sendto(s, q, pos, 0, (const struct sockaddr*)&d, sizeof(d));
+            }
+        }
+    }
+
+    uint64_t t0 = el_mono_ms();
+    int resolved = 0;
+    while (resolved < need && (el_mono_ms() - t0) < 400ULL) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv = {0, 40000};
+        int sr = select(s + 1, &rfds, NULL, NULL, &tv);
+        if (sr <= 0) continue;
+        for (int burst = 0; burst < 32; ++burst) {
+            uint8_t resp[512];
+            ssize_t rn = recv(s, resp, sizeof(resp), 0);
+            if (rn < 12) break;
+            uint16_t rid = (uint16_t)(((uint16_t)resp[0] << 8) | resp[1]);
+            if ((rid & 0xFF00U) != 0x4C00U) continue;
+            int k = (int)(rid & 0xFFU);
+            if (k < 0 || k >= npick || list[pick[k]].ip_net != 0) continue;
+            uint16_t qd = (uint16_t)(((uint16_t)resp[4] << 8) | resp[5]);
+            uint16_t an = (uint16_t)(((uint16_t)resp[6] << 8) | resp[7]);
+            size_t off = 12;
+            for (uint16_t qn = 0; qn < qd && off < (size_t)rn; ++qn) {
+                if (asl_dns_skip_name(resp, (size_t)rn, off, &off) != 0 || off + 4 > (size_t)rn) { an = 0; break; }
+                off += 4;
+            }
+            for (uint16_t ai = 0; ai < an && off + 12 <= (size_t)rn; ++ai) {
+                if (asl_dns_skip_name(resp, (size_t)rn, off, &off) != 0 || off + 10 > (size_t)rn) break;
+                uint16_t rtype = (uint16_t)(((uint16_t)resp[off] << 8) | resp[off + 1]);
+                uint16_t rdlen = (uint16_t)(((uint16_t)resp[off + 8] << 8) | resp[off + 9]);
+                off += 10;
+                if (off + rdlen > (size_t)rn) break;
+                if (rtype == 1 && rdlen == 4) {
+                    memcpy(&list[pick[k]].ip_net, resp + off, 4);
+                    resolved++;
+                    break;
+                }
+                off += rdlen;
+            }
+        }
+    }
+    close(s);
+}
+
+// Extract operator prefix from proxy name (e.g. "WX5FWD-249" -> "WX5FWD", "PI9NOZ #136" -> "PI9NOZ")
+static void el_proxy_operator(const char* name, char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!name) return;
+    size_t j = 0;
+    for (size_t i = 0; name[i] && j + 1 < out_sz; ++i) {
+        char c = name[i];
+        if (c == ' ' || c == '-' || c == '#' || c == '_') break;
+        out[j++] = (char)toupper((unsigned char)c);
+    }
+    out[j] = '\0';
+}
+
+// Parallel non-blocking DNS + TCP RTT + 8-byte nonce interrogation across diverse Ready proxies!
+// Picks lowest-ping, least-congested, dedicated (single-user) verified-live proxies in ~1.0-1.4s total.
 static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
     if (!list || cnt <= 0) return;
     // Select up to 32 diverse candidates: prefer dedicated single-user Ready proxies (load_max==0)
-    // over shared multi-slot proxies (load_max>1), capped at 2 per /24 subnet to span regions!
+    // over shared multi-slot proxies (load_max>1), capped at 2 per operator & 2 per /24 subnet to span regions!
     int pick[32];
     int npick = 0;
+    char ops[32][16];
+    int op_cnt[32];
+    int nop = 0;
     uint32_t subnets[32];
     int sub_cnt[32];
     int nsub = 0;
@@ -617,29 +764,41 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
             if (pass == 0 && (is_multi || (is_link && !list[i].allows_link))) continue;
             if (pass == 1 && (!is_multi || (is_link && !list[i].allows_link))) continue;
             if (pass == 2 && (!is_link || list[i].allows_link)) continue;
+            char op[16];
+            el_proxy_operator(list[i].name, op, sizeof(op));
+            int dup = 0;
+            for (int k = 0; k < nop; ++k) {
+                if (op[0] && strcmp(ops[k], op) == 0 && op_cnt[k] >= 2) { dup = 1; break; }
+            }
             struct in_addr ina;
             uint32_t s24 = 0;
             if (inet_pton(AF_INET, list[i].host, &ina) == 1) s24 = ina.s_addr & 0x00FFFFFFU;
-            int dup = 0;
-            for (int k = 0; k < nsub; ++k) {
-                if (s24 != 0 && subnets[k] == s24) {
-                    if (sub_cnt[k] >= 2) { dup = 1; break; }
-                }
+            for (int k = 0; k < nsub && !dup; ++k) {
+                if (s24 != 0 && subnets[k] == s24 && sub_cnt[k] >= 2) { dup = 1; break; }
             }
             if (dup) continue;
+            int found_o = 0;
+            for (int k = 0; k < nop; ++k) {
+                if (op[0] && strcmp(ops[k], op) == 0) { op_cnt[k]++; found_o = 1; break; }
+            }
+            if (!found_o && op[0] && nop < 32) { snprintf(ops[nop], sizeof(ops[nop]), "%s", op); op_cnt[nop] = 1; nop++; }
             int found_s = 0;
             for (int k = 0; k < nsub; ++k) {
                 if (s24 != 0 && subnets[k] == s24) { sub_cnt[k]++; found_s = 1; break; }
             }
-            if (!found_s && nsub < 32) { subnets[nsub] = s24; sub_cnt[nsub] = 1; nsub++; }
+            if (!found_s && s24 != 0 && nsub < 32) { subnets[nsub] = s24; sub_cnt[nsub] = 1; nsub++; }
             pick[npick++] = i;
         }
     }
     if (npick == 0) return;
 
+    // Resolve all DNS-hostname proxies in parallel (~50-250 ms) before firing parallel TCP connects!
+    el_dns_batch_resolve(list, pick, npick);
+
     int fds[32];
     int state[32]; // 0=connecting, 1=waiting_nonce, 2=done, -1=failed
     uint64_t t0[32];
+    int tcp_rtt[32]; // true network TCP SYN-ACK RTT (excludes proxy's 500ms anti-flood nonce sleep!)
     uint8_t nbuf[32][8];
     int ngot[32];
     uint64_t start_ms = el_mono_ms();
@@ -648,18 +807,21 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
         fds[k] = -1;
         state[k] = -1;
         ngot[k] = 0;
+        tcp_rtt[k] = -1;
         t0[k] = start_ms;
+        if (list[pick[k]].ip_net == 0) continue;
         struct sockaddr_in dst;
-        if (inet_pton(AF_INET, list[pick[k]].host, &dst.sin_addr) != 1) continue;
-        dst.sin_family = AF_INET;
-        dst.sin_port   = htons(list[pick[k]].port);
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family      = AF_INET;
+        dst.sin_addr.s_addr = list[pick[k]].ip_net;
+        dst.sin_port        = htons(list[pick[k]].port);
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) continue;
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         int rc = connect(fd, (const struct sockaddr*)&dst, sizeof(dst));
         if (rc == 0) {
-            fds[k] = fd; state[k] = 1; t0[k] = el_mono_ms();
+            fds[k] = fd; state[k] = 1; t0[k] = el_mono_ms(); tcp_rtt[k] = 1;
         } else if (errno == EINPROGRESS) {
             fds[k] = fd; state[k] = 0; t0[k] = el_mono_ms();
         } else {
@@ -667,8 +829,11 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
         }
     }
 
-    // Pump all sockets in parallel for up to 1800 ms total
-    while (el_mono_ms() - start_ms < 1800ULL) {
+    // Pump all sockets in parallel (<= 1400 ms max, early exit once >=6 verified & >=2 fast <120ms!)
+    int verified_cnt = 0;
+    int fast_cnt = 0;
+    while (el_mono_ms() - start_ms < 1400ULL) {
+        if ((el_mono_ms() - start_ms) >= 700ULL && verified_cnt >= 6 && fast_cnt >= 2) break;
         fd_set rfds, wfds;
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
@@ -681,7 +846,7 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
             if (fds[k] > maxfd) maxfd = fds[k];
         }
         if (!active) break;
-        struct timeval tv = {0, 80000};
+        struct timeval tv = {0, 50000};
         int sr = select(maxfd + 1, &rfds, &wfds, NULL, &tv);
         if (sr <= 0) continue;
         uint64_t now_ms = el_mono_ms();
@@ -690,6 +855,8 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
             if (state[k] == 0 && FD_ISSET(fds[k], &wfds)) {
                 int err = 0; socklen_t elen = sizeof(err);
                 if (getsockopt(fds[k], SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                    int r = (int)(now_ms - t0[k]);
+                    tcp_rtt[k] = (r < 1) ? 1 : r;
                     state[k] = 1;
                 } else {
                     close(fds[k]); fds[k] = -1; state[k] = -1;
@@ -706,9 +873,11 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
                             if (nbuf[k][b] < 0x20 || nbuf[k][b] > 0x7E) ok_ascii = 0;
                         }
                         if (ok_ascii) {
-                            int rtt = (int)(now_ms - t0[k]);
+                            int rtt = (tcp_rtt[k] > 0) ? tcp_rtt[k] : (int)(now_ms - t0[k]);
                             if (rtt < 1) rtt = 1;
                             list[pick[k]].rtt_ms = rtt;
+                            verified_cnt++;
+                            if (rtt < 120) fast_cnt++;
                         }
                         close(fds[k]); fds[k] = -1; state[k] = 2;
                     }
@@ -719,9 +888,11 @@ static void el_probe_and_rank_proxies(ElProxyInfo* list, int cnt, int is_link) {
     time_t now_p = time(NULL);
     for (int k = 0; k < npick; ++k) {
         if (fds[k] >= 0) close(fds[k]);
-        if (list[pick[k]].rtt_ms < 0) {
+        // Only mark explicitly failed/closed proxies as Unreachable (not ones still waiting on early exit)
+        if (list[pick[k]].rtt_ms < 0 && state[k] == -1) {
             list[pick[k]].bad_until = now_p + 600;
-            snprintf(list[pick[k]].fail_reason, sizeof(list[pick[k]].fail_reason), "Unreachable");
+            snprintf(list[pick[k]].fail_reason, sizeof(list[pick[k]].fail_reason),
+                     list[pick[k]].ip_net == 0 ? "DNS failed" : "Unreachable");
         }
     }
 
@@ -762,6 +933,7 @@ static void el_mark_proxy_bad(EchoLinkClient* el, const char* host, uint16_t por
 }
 
 static int el_fetch_public_proxies(EchoLinkClient* el, int is_link) {
+    uint64_t t_fetch0 = el_mono_ms();
     const char* host = el->proxy_list_host[0] ? el->proxy_list_host : "www.echolink.org";
     uint16_t port = el->proxy_list_port ? el->proxy_list_port : 80;
     struct sockaddr_in dst;
@@ -800,13 +972,16 @@ static int el_fetch_public_proxies(EchoLinkClient* el, int is_link) {
     free(html);
     if (n > 0) {
         el_probe_and_rank_proxies(tmp, n, is_link);
+        int nver = 0;
+        for (int i = 0; i < n; ++i) if (tmp[i].rtt_ms > 0) nver++;
         pthread_mutex_lock(&el->lock);
         memcpy(el->proxies, tmp, (size_t)n * sizeof(ElProxyInfo));
         el->proxy_cnt = n;
         el->proxy_list_ts = time(NULL);
         pthread_mutex_unlock(&el->lock);
-        fprintf(stderr, "echolink: probed %d Ready public proxies (best: %s %s:%u rtt=%dms load=%d%%)\n",
-                n, tmp[0].name, tmp[0].host, (unsigned)tmp[0].port, tmp[0].rtt_ms, tmp[0].load_pct);
+        fprintf(stderr, "echolink: probed %d Ready public proxies (%d verified in %ums; best: %s %s:%u rtt=%dms load=%d%%)\n",
+                n, nver, (unsigned)(el_mono_ms() - t_fetch0),
+                tmp[0].name, tmp[0].host, (unsigned)tmp[0].port, tmp[0].rtt_ms, tmp[0].load_pct);
     }
     free(tmp);
     return n;
@@ -823,6 +998,7 @@ static void el_proxy_close(EchoLinkClient* el) {
     pthread_mutex_lock(&el->lock);
     el->proxy_connected = 0;
     el->active_proxy_rtt_ms = -1;
+    el->active_proxy_ip_net = 0;
     el->active_proxy_name[0] = '\0';
     el->active_proxy_addr[0] = '\0';
     pthread_mutex_unlock(&el->lock);
@@ -836,17 +1012,17 @@ static int el_proxy_connect_one(EchoLinkClient* el, const char* host, uint16_t p
     struct sockaddr_in dst;
     if (el_resolve_ipv4(host, port, &dst) != 0) return -1;
     uint64_t t_conn0 = el_mono_ms();
-    int fd = el_tcp_connect_timeout(&dst, 3500);
+    int fd = el_tcp_connect_timeout(&dst, 2500);
     if (fd < 0) return -1;
+    int conn_rtt = (int)(el_mono_ms() - t_conn0);
+    if (conn_rtt < 1) conn_rtt = 1;
 
     // 1. Receive 8-byte ASCII nonce challenge from proxy server
     uint8_t nonce[8];
-    if (el_tcp_read_exact(fd, nonce, 8, 3500) != 8) {
+    if (el_tcp_read_exact(fd, nonce, 8, 2500) != 8) {
         close(fd);
         return -1;
     }
-    int conn_rtt = (int)(el_mono_ms() - t_conn0);
-    if (conn_rtt < 1) conn_rtt = 1;
 
     // 2. Compute raw 16-byte MD5(UPPERCASE(password) + 8-byte nonce)
     char pw_up[80], cs_up[24];
@@ -901,6 +1077,7 @@ static int el_proxy_connect_one(EchoLinkClient* el, const char* host, uint16_t p
     pthread_mutex_lock(&el->lock);
     el->proxy_connected = 1;
     el->active_proxy_rtt_ms = conn_rtt;
+    el->active_proxy_ip_net = dst.sin_addr.s_addr;
     snprintf(el->active_proxy_name, sizeof(el->active_proxy_name), "%.47s", (name && name[0]) ? name : host);
     snprintf(el->active_proxy_addr, sizeof(el->active_proxy_addr), "%.63s:%u", host, (unsigned)port);
     pthread_mutex_unlock(&el->lock);
@@ -1215,34 +1392,45 @@ static int el_sync_directory(EchoLinkClient* el) {
         return -1;
     }
 
-    // 2. Fetch live station list ("s") to verify password, build lookup table & auto-discover our own Node #!
-    if (el->dir_port_override == 0) usleep(350000); // give EchoLink directory cluster time to commit ONLINE logon
+    // 2. Fetch live station list ("s") to verify login, build lookup table & auto-discover our own Node #!
+    if (el->dir_port_override == 0) usleep(300000); // give EchoLink directory cluster time to commit ONLINE logon
     size_t list_cap = 768 * 1024;
     char* list_buf = (char*)malloc(list_cap);
     if (!list_buf) return -1;
     ElStation* stns = (ElStation*)calloc(EL_MAX_STATIONS, sizeof(ElStation));
     if (!stns) { free(list_buf); return -1; }
 
-    char my_node[24] = "", srv_msg[160] = "";
+    char my_node[24] = "", srv_msg[160] = "", occupant_cs[24] = "";
     int scnt = -1;
     ssize_t ln = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt > 0) usleep(1500000);
+        if (attempt > 0) usleep(700000);
         ln = el_dir_transaction(el, dir_sin.sin_addr.s_addr, dport,
                                 "s", 1, list_buf, list_cap, 1);
         if (ln <= 0) break;
-        my_node[0] = '\0'; srv_msg[0] = '\0';
+        my_node[0] = '\0'; srv_msg[0] = '\0'; occupant_cs[0] = '\0';
         scnt = el_parse_station_list(list_buf, cs_up, stns, EL_MAX_STATIONS,
                                      my_node, sizeof(my_node), srv_msg, sizeof(srv_msg));
-        if (scnt > 0 || (srv_msg[0] && (strcasestr(srv_msg, "INCORRECT PASSWORD") ||
-                                        strcasestr(srv_msg, "NOT VALIDATED") ||
-                                        strcasestr(srv_msg, "ACCESS DENIED") ||
-                                        strcasestr(srv_msg, "INVALID CALLSIGN") ||
-                                        strcasestr(srv_msg, "BLOCKED")))) {
+        if (scnt > 0 && my_node[0]) break; // confirmed our callsign is live in the directory!
+        if (srv_msg[0] && (strcasestr(srv_msg, "INCORRECT PASSWORD") ||
+                           strcasestr(srv_msg, "NOT VALIDATED") ||
+                           strcasestr(srv_msg, "ACCESS DENIED") ||
+                           strcasestr(srv_msg, "INVALID CALLSIGN") ||
+                           strcasestr(srv_msg, "BLOCKED"))) {
             break;
         }
-        fprintf(stderr, "echolink: station list attempt %d returned %d stns (%zd B, msg='%.80s')\n",
-                attempt + 1, scnt, ln, srv_msg);
+        // If stations came back without our callsign, check if another callsign holds our proxy IP
+        if (scnt > 0 && !my_node[0] && el->proxy_connected && el->active_proxy_ip_net != 0) {
+            for (int si = 0; si < scnt; ++si) {
+                if (stns[si].ip_net == el->active_proxy_ip_net && strcasecmp(stns[si].callsign, cs_up) != 0) {
+                    snprintf(occupant_cs, sizeof(occupant_cs), "%.23s", stns[si].callsign);
+                    break;
+                }
+            }
+            if (occupant_cs[0]) break;
+        }
+        fprintf(stderr, "echolink: station list attempt %d returned %d stns (self=%s, %zd B, msg='%.80s')\n",
+                attempt + 1, scnt, my_node[0] ? my_node : "missing", ln, srv_msg);
     }
     free(list_buf);
 
@@ -1276,19 +1464,40 @@ static int el_sync_directory(EchoLinkClient* el) {
 
     if (!auth_err && scnt == 0) {
         free(stns);
+        int not_logged = (srv_msg[0] && strcasestr(srv_msg, "NOT LOGGED IN") != NULL);
         pthread_mutex_lock(&el->lock);
         el->registered = 0;
         if (srv_msg[0]) {
             snprintf(el->server_msg, sizeof(el->server_msg), "%.159s", srv_msg);
-            snprintf(el->reg_status, sizeof(el->reg_status), "Proxy dir failed: %.96s", srv_msg);
+            snprintf(el->reg_status, sizeof(el->reg_status), "%.112s", srv_msg);
         } else {
             snprintf(el->reg_status, sizeof(el->reg_status), "Directory returned 0 stations — rotating proxy...");
         }
         pthread_mutex_unlock(&el->lock);
-        return -1;
+        return not_logged ? -4 : -1;
     }
 
-    // If newly logged-in callsign wasn't propagated to directory snapshot yet, look up Node # via node_lookup.jsp
+    // Guard against false "Online" when a previous/other callsign is still logged in at the same proxy IP!
+    if (!auth_err && scnt > 0 && !my_node[0] && el->dir_port_override == 0) {
+        free(stns);
+        pthread_mutex_lock(&el->lock);
+        el->registered = 0;
+        if (occupant_cs[0]) {
+            snprintf(el->reg_status, sizeof(el->reg_status),
+                     "%.20s not in dir (proxy IP held by %.20s) — rotating...", cs_up, occupant_cs);
+            fprintf(stderr, "echolink: %s not in directory (%d stns; proxy IP currently held by %s)\n",
+                    cs_up, scnt, occupant_cs);
+            pthread_mutex_unlock(&el->lock);
+            return -5;
+        }
+        snprintf(el->reg_status, sizeof(el->reg_status),
+                 "%.20s not accepted in directory — check password/validation", cs_up);
+        fprintf(stderr, "echolink: %s not found in directory (%d stns) — login not accepted\n", cs_up, scnt);
+        pthread_mutex_unlock(&el->lock);
+        return -4;
+    }
+
+    // If newly logged-in callsign node # wasn't in snapshot (e.g. loopback test override), look up via node_lookup.jsp
     if (!auth_err && !my_node[0]) {
         (void)el_lookup_own_node_http(el, cs_up, my_node, sizeof(my_node));
     }
@@ -1307,6 +1516,10 @@ static int el_sync_directory(EchoLinkClient* el) {
         el->dir_count   = scnt;
         el->last_dir_ts = time(NULL);
         el->registered  = 1;
+        el->last_dir_ip_net = dir_sin.sin_addr.s_addr;
+        snprintf(el->logged_cs,  sizeof(el->logged_cs),  "%s", cs_up);
+        snprintf(el->logged_pw,  sizeof(el->logged_pw),  "%s", pw);
+        snprintf(el->logged_loc, sizeof(el->logged_loc), "%s", loc);
         snprintf(el->server_msg, sizeof(el->server_msg), "%.159s", srv_msg);
         if (my_node[0]) snprintf(el->discovered_node, sizeof(el->discovered_node), "%s", my_node);
         char via[64];
@@ -1327,6 +1540,32 @@ static int el_sync_directory(EchoLinkClient* el) {
     pthread_mutex_unlock(&el->lock);
     fprintf(stderr, "echolink: directory sync -> %s\n", el->reg_status);
     return auth_err ? -4 : 0;
+}
+
+// Cleanly send OFF-V3.40 logout to EchoLink directory before switching callsigns or disconnecting proxy
+static void el_send_offline(EchoLinkClient* el) {
+    if (!el) return;
+    char lcs[24] = "", lpw[128] = "", lloc[64] = "";
+    uint32_t dip = 0;
+    uint16_t dport = 5200;
+    pthread_mutex_lock(&el->lock);
+    if (el->registered && el->logged_cs[0] && el->last_dir_ip_net != 0) {
+        snprintf(lcs, sizeof(lcs), "%s", el->logged_cs);
+        snprintf(lpw, sizeof(lpw), "%s", el->logged_pw);
+        snprintf(lloc, sizeof(lloc), "%s", el->logged_loc[0] ? el->logged_loc : "LibreNode");
+        dip = el->last_dir_ip_net;
+        dport = el->dir_port_override ? el->dir_port_override : 5200;
+    }
+    el->logged_cs[0] = '\0';
+    el->registered = 0;
+    pthread_mutex_unlock(&el->lock);
+    if (!lcs[0] || !dip) return;
+    char cmd[256], resp[64];
+    int n = snprintf(cmd, sizeof(cmd), "l%s\xAC\xAC%s\rOFF-V3.40\r%s\r", lcs, lpw, lloc);
+    if (n > 0) {
+        (void)el_dir_transaction(el, dip, dport, cmd, (size_t)n, resp, sizeof(resp), 0);
+        fprintf(stderr, "echolink: sent OFFLINE (OFF-V3.40) for %s\n", lcs);
+    }
 }
 
 // Look up an EchoLink station by numeric Node # OR Callsign (e.g. "9999" or "*ECHOTEST*")
@@ -1396,6 +1635,7 @@ static void* el_worker_thread(void* arg) {
         }
 
         if (reconf) {
+            el_send_offline(el);
             el_proxy_close(el);
             last_sync = 0;
             last_retry = 0;
@@ -1405,6 +1645,7 @@ static void* el_worker_thread(void* arg) {
         }
 
         if (!en) {
+            if (el->registered) el_send_offline(el);
             if (el->proxy_fd >= 0) el_proxy_close(el);
             pthread_mutex_lock(&el->lock);
             el->registered = 0;
@@ -1571,26 +1812,35 @@ static void* el_worker_thread(void* arg) {
                          (src == -2) ? "Proxy rejected password — rotating..." : "Proxy access denied — rotating...");
                 pthread_mutex_unlock(&el->lock);
                 continue;
+            } else if (src == -5 && strcmp(mode, "proxy_auto") == 0) {
+                // Proxy IP is currently held by another EchoLink callsign — blacklist & rotate immediately
+                el_mark_proxy_bad(el, cur_px_host, cur_px_port, "IP occupied", 600);
+                el_proxy_close(el);
+                last_retry = 0;
+                last_sync = 0;
+                continue;
             } else if (src == -4 && strcmp(mode, "proxy_auto") == 0) {
-                // Auto-recovery on directory auth/session collision (common on shared multi-slot proxies):
-                // blacklist this proxy and rotate immediately across up to 3 distinct proxies!
+                // Auto-recovery on directory auth/login rejection:
+                // test across up to 3 distinct proxies before pausing so we don't spin through 30 proxies!
                 consec_auth_fails++;
-                el_mark_proxy_bad(el, cur_px_host, cur_px_port, "Dir auth failed", 900);
-                fprintf(stderr, "echolink: directory auth failed via %s:%u (attempt %d/3) — blacklisting & rotating proxy\n",
-                        cur_px_host, (unsigned)cur_px_port, consec_auth_fails);
+                el_mark_proxy_bad(el, cur_px_host, cur_px_port, "Dir auth failed", 600);
+                fprintf(stderr, "echolink: directory login rejected for %s via %s:%u (attempt %d/3)\n",
+                        cs, cur_px_host, (unsigned)cur_px_port, consec_auth_fails);
                 el_proxy_close(el);
                 if (consec_auth_fails < 3) {
                     last_retry = 0;
                     last_sync = 0;
                     pthread_mutex_lock(&el->lock);
                     snprintf(el->reg_status, sizeof(el->reg_status),
-                             "Proxy %.32s failed dir auth — trying next proxy (%d/3)...", cur_px_host, consec_auth_fails);
+                             "Proxy %.28s rejected %.16s — trying next proxy (%d/3)...", cur_px_host, cs, consec_auth_fails);
                     pthread_mutex_unlock(&el->lock);
                     continue;
                 } else {
+                    last_retry = now + 295; // pause 5 min before retrying unless user saves new settings / reconnects
+                    consec_auth_fails = 0;
                     pthread_mutex_lock(&el->lock);
                     snprintf(el->reg_status, sizeof(el->reg_status),
-                             "EchoLink password rejected across 3 proxies — verify callsign/password");
+                             "%.16s login rejected across 3 proxies — verify EchoLink password/callsign", cs);
                     pthread_mutex_unlock(&el->lock);
                 }
             } else if (src == -1 && want_proxy) {
