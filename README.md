@@ -71,7 +71,8 @@ Open the **Security & Logs** page in the sidebar to configure device security:
 - **Login Screen & Strong Password Policy**: Enable authentication from the LAN with salted 10,000-iteration SHA-256 hashing, `HttpOnly` + `SameSite=Lax` + `Secure` session cookies, per-IP exponential-backoff rate limiting, and strict cross-origin CSRF enforcement.
 - **Remote / Tunnel Fresh-Install Lockout**: If exposed via a reverse proxy or tunnel (e.g. Cloudflare Tunnel) before a password is set, remote visitors are automatically locked out until an administrator enables password protection from the local LAN.
 - **Role-Based Access Control (RBAC)**: Optionally allow operators to request accounts (with amateur callsign validation) and approve them as `viewer` (read-only telemetry), `operator` (connect/disconnect, DTMF, parrot), or `admin` (RF config, credentials, HTTPS, user management, audit logs).
-- **Persistent Security Audit Log**: Records logins, failed attempts, lockouts, CSRF blocks, RF/config changes, node connects/disconnects, and user approvals in `/boot/librenode/access.log` (`0600`), viewable and filterable directly in the dashboard.
+- **System Time (NTP) & DNS Fallback**: Automatically syncs the board clock via `pool.ntp.org` (`chrony`) with DHCP-preserving DNS fallback (local gateway → Quad9 `9.9.9.9` → Cloudflare `1.1.1.1` → Google `8.8.8.8`) and auto-heals `1970`-dated self-signed TLS certs. Custom NTP server IPs or hostnames can be configured directly under **Security & Logs → System Time & NTP Servers**.
+- **Persistent Security Audit Log**: Records logins, failed attempts, lockouts, CSRF blocks, RF/config/NTP changes, node connects/disconnects, and user approvals in `/boot/librenode/access.log` (`0600`), viewable and filterable directly in the dashboard.
 
 ---
 
@@ -88,11 +89,52 @@ Open the **Security & Logs** page in the sidebar to configure device security:
 
 ## Building & Verification (From Source)
 
-### Prerequisites (Ubuntu / Debian)
+### Prerequisites
+
+#### Ubuntu / Debian / WSL2
 ```bash
-sudo apt-get install verilator build-essential gcc-arm-linux-gnueabihf python3 curl nodejs npm
+sudo apt-get update
+sudo apt-get install -y verilator build-essential gcc-arm-linux-gnueabihf \
+    python3 curl git xz-utils nodejs npm
 npm install --prefix web esbuild
 ```
+
+#### Fedora / RHEL / Rocky / AlmaLinux
+```bash
+sudo dnf install -y verilator gcc gcc-c++ make python3 curl git xz nodejs npm \
+    gcc-arm-linux-gnu glibc-static
+npm install --prefix web esbuild
+# Note: Fedora ships arm-linux-gnu-gcc (pass ARM_CC=arm-linux-gnu-gcc if using distro toolchain,
+# or install Arm GNU Toolchain arm-none-linux-gnueabihf-gcc for Cortex-A9 hard-float static builds).
+```
+
+#### Arch Linux / Manjaro
+```bash
+sudo pacman -S --needed verilator base-devel python curl git xz nodejs npm
+# For ARM Cortex-A9 hard-float cross-compilation (via AUR or Arm GNU Toolchain):
+# yay -S arm-linux-gnueabihf-gcc
+npm install --prefix web esbuild
+```
+
+#### openSUSE (Tumbleweed / Leap)
+```bash
+sudo zypper install -y verilator gcc gcc-c++ make python3 curl git xz nodejs npm \
+    cross-arm-linux-gnueabihf-gcc
+npm install --prefix web esbuild
+```
+
+#### macOS (Homebrew)
+```bash
+brew install verilator python3 curl git xz node esbuild
+# Host verification (`make verify`) and web bundling (`make web`) run natively on macOS.
+# For static Linux ARM cross-compilation (`make arm`), use a Linux container/VM or an
+# arm-linux-gnueabihf cross-toolchain and pass ARM_CC=<path-to-arm-gcc>.
+```
+
+#### Windows
+Use **WSL2** with Ubuntu (recommended) and follow the **Ubuntu / Debian / WSL2** commands above.
+
+*(To cross-compile with a custom ARM toolchain prefix, override `ARM_CC`, e.g. `make arm ARM_CC=arm-none-linux-gnueabihf-gcc`.)*
 
 ### Run Full Verification Suite
 ```bash
