@@ -33,7 +33,7 @@ How it works (lossless, zero root required):
      and writes `sdimg/librenode/fpga_util.json`.
 
 Usage:
-  python3 scripts/build_sd_release.py --board libre --version v1.0.0 <upstream_sd_dir_or_zip> [output.zip]
+  python3 scripts/build_sd_release.py --board libre --version v1.1.0 <upstream_sd_dir_or_zip> [output.zip]
   python3 scripts/build_sd_release.py --ramdisk <src uramdisk.image.xz> <dst uramdisk.image.xz>
 """
 
@@ -67,7 +67,7 @@ allow
 
 UDHCPC_DNS_NTP_HOOK = """#!/bin/sh
 # Ensure DNS fallback (Quad9 9.9.9.9 / Cloudflare 1.1.1.1 / Google 8.8.8.8) when DHCP omits DNS,
-# and kick chronyd online once an interface gets a lease.
+# record fresh DHCP leases for RF IP announcement, and kick chronyd online once leased.
 case "$1" in
   bound|renew)
     RES=/etc/resolv.conf
@@ -83,10 +83,45 @@ case "$1" in
       CNT=$((CNT + 1))
     done
     grep -q '^options ' "$RES" 2>/dev/null || echo "options timeout:2 attempts:1" >> "$RES"
+    if [ -n "$ip" ]; then
+      LEASE_FILE=/tmp/librenode_dhcp_lease
+      PREV_IP=$(awk '{print $1; exit}' "$LEASE_FILE" 2>/dev/null || true)
+      if [ "$1" = "bound" ] || [ "$ip" != "$PREV_IP" ]; then
+        printf '%s %s %s\n' "$ip" "${interface:-eth0}" "$(date +%s 2>/dev/null || echo 1)" > "${LEASE_FILE}.tmp" 2>/dev/null && \
+          mv -f "${LEASE_FILE}.tmp" "$LEASE_FILE" 2>/dev/null || true
+      fi
+    fi
     if command -v chronyc >/dev/null 2>&1; then
       chronyc -a online >/dev/null 2>&1 || true
       chronyc -a burst 4/4 >/dev/null 2>&1 || true
     fi
+    ;;
+esac
+exit 0
+"""
+
+IFPLUGD_ACTION_SCRIPT = """#!/bin/sh
+# LibreNode ifplugd action: support DHCP, static IP recovery, and automatic static->DHCP fallback on link-up
+ETH_IPADDR=$(fw_printenv -n ipaddr_eth 2>/dev/null || true)
+
+case "$2" in
+  up)
+    if [ -z "$ETH_IPADDR" ] || [ "$ETH_IPADDR" = "dhcp" ]; then
+      /sbin/udhcpc -i "$1" -t 15 -T 4 -n -q -x "hostname:$(hostname)"
+    elif [ "$ETH_IPADDR" != "AP" ]; then
+      /sbin/ifdown "$1" >/dev/null 2>&1 || true
+      /sbin/ifup "$1" >/dev/null 2>&1 || true
+      if [ -x /etc/init.d/S99librenode ]; then
+        /etc/init.d/S99librenode dhcp-fallback >/dev/null 2>&1 &
+      fi
+    fi
+    ;;
+  down)
+    if [ -f "/var/run/udhcpc.${1}.pid" ]; then
+      kill "$(cat "/var/run/udhcpc.${1}.pid" 2>/dev/null)" 2>/dev/null || true
+      rm -f "/var/run/udhcpc.${1}.pid"
+    fi
+    /sbin/ip addr flush dev "$1"
     ;;
 esac
 exit 0
@@ -100,6 +135,85 @@ CFG_DIR=/boot/librenode
 CRT="$CFG_DIR/server.crt"
 KEY="$CFG_DIR/server.key"
 TLS_PIDS=/tmp/librenode_tls.pids
+
+ensure_network_dhcp_fallback() {
+  # If eth0 has Ethernet carrier and is configured with a static IP (not AP mode),
+  # verify its gateway is actually reachable (ICMP or ARP). If unreachable on this LAN,
+  # fall back to DHCP automatically; if no DHCP server answers either (e.g. direct bench
+  # cable), restore the original static IP so direct connections keep working.
+  if [ -f "$CFG_DIR/dhcp_fallback.conf" ]; then
+    . "$CFG_DIR/dhcp_fallback.conf" 2>/dev/null || true
+    [ "${DHCP_FALLBACK:-1}" = "0" ] && return 0
+  fi
+  [ -d /sys/class/net/eth0 ] || return 0
+  grep -Eq 'iface[[:space:]]+eth0[[:space:]]+inet[[:space:]]+static' /etc/network/interfaces 2>/dev/null || return 0
+  if [ -f /var/run/udhcpdlan.pid ] && kill -0 "$(cat /var/run/udhcpdlan.pid 2>/dev/null)" 2>/dev/null; then
+    return 0
+  fi
+  if [ -f /var/run/udhcpc.eth0.pid ] && kill -0 "$(cat /var/run/udhcpc.eth0.pid 2>/dev/null)" 2>/dev/null; then
+    return 0
+  fi
+
+  # Wait up to 5s for link carrier on eth0
+  CARRIER=0
+  for _i in 1 2 3 4 5; do
+    if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)" = "1" ]; then
+      CARRIER=1
+      break
+    fi
+    sleep 1
+  done
+  [ "$CARRIER" -eq 1 ] || return 0
+
+  OLD_CIDR=$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet / {print $2; exit}')
+  OLD_GW=$(ip route show dev eth0 2>/dev/null | awk '/^default/ {print $3; exit}')
+  [ -n "$OLD_CIDR" ] || return 0
+
+  REACHABLE=0
+  if [ -n "$OLD_GW" ]; then
+    if ping -c 2 -W 2 -I eth0 "$OLD_GW" >/dev/null 2>&1; then
+      REACHABLE=1
+    elif ip neigh show dev eth0 "$OLD_GW" 2>/dev/null | grep -Eq 'REACHABLE|STALE|DELAY'; then
+      REACHABLE=1
+    fi
+  else
+    if ping -c 1 -W 2 9.9.9.9 >/dev/null 2>&1; then
+      REACHABLE=1
+    fi
+  fi
+  [ "$REACHABLE" -eq 1 ] && return 0
+
+  logger -t librenode "Static IP ($OLD_CIDR gw=${OLD_GW:-none}) unreachable on eth0; trying DHCP fallback" 2>/dev/null || true
+  rm -f /tmp/librenode_dhcp_lease /tmp/librenode_dhcp_fallback
+  HN=$(cat /etc/hostname 2>/dev/null || echo librenode)
+  udhcpc -i eth0 -x "hostname:$HN" -s /usr/share/udhcpc/default.script \
+    -p /var/run/udhcpc.eth0.pid -t 4 -T 2 -b >/dev/null 2>&1
+
+  LEASED=0
+  for _w in 1 2 3 4 5 6 7 8 9; do
+    if [ -s /tmp/librenode_dhcp_lease ] && grep -q ' eth0 ' /tmp/librenode_dhcp_lease 2>/dev/null; then
+      LEASED=1
+      break
+    fi
+    sleep 1
+  done
+
+  if [ "$LEASED" -eq 1 ]; then
+    echo 1 > /tmp/librenode_dhcp_fallback
+    NEW_IP=$(awk '{print $1; exit}' /tmp/librenode_dhcp_lease 2>/dev/null || true)
+    logger -t librenode "DHCP fallback succeeded on eth0: $NEW_IP" 2>/dev/null || true
+  else
+    if [ -f /var/run/udhcpc.eth0.pid ]; then
+      kill "$(cat /var/run/udhcpc.eth0.pid 2>/dev/null)" 2>/dev/null || true
+      rm -f /var/run/udhcpc.eth0.pid
+    fi
+    ip addr flush dev eth0 2>/dev/null || true
+    ip addr add "$OLD_CIDR" dev eth0 2>/dev/null || true
+    ip link set eth0 up 2>/dev/null || true
+    [ -n "$OLD_GW" ] && ip route replace default via "$OLD_GW" dev eth0 2>/dev/null || true
+    logger -t librenode "No DHCP server responded on eth0; restored static IP $OLD_CIDR" 2>/dev/null || true
+  fi
+}
 
 ensure_dns() {
   # Keep DHCP-supplied nameservers first; if DHCP did not provide DNS (static IP or
@@ -279,8 +393,9 @@ start() {
       echo fdd > "$SYS/ensm_mode" 2>/dev/null || true
     fi
 
-    # Ensure working DNS fallback (DHCP -> gateway -> Quad9 / Cloudflare / Google)
-    # and sync system clock via pool.ntp.org BEFORE TLS cert check / daemon start!
+    # If static IP on eth0 is unreachable on this LAN, automatically fall back to DHCP
+    # before configuring DNS fallback, NTP sync, TLS certs, and LibreNode daemon!
+    ensure_network_dhcp_fallback
     ensure_dns
     ensure_ntp
 
@@ -308,11 +423,12 @@ stop() {
 }
 
 case "$1" in
-  start)      start ;;
-  stop)       stop ;;
-  restart)    stop; sleep 1; start ;;
-  reload-tls) start_tls ;;
-  *)          echo "Usage: $0 {start|stop|restart|reload-tls}"; exit 1 ;;
+  start)         start ;;
+  stop)          stop ;;
+  restart)       stop; sleep 1; start ;;
+  reload-tls)    start_tls ;;
+  dhcp-fallback) ensure_network_dhcp_fallback; ensure_dns; ensure_ntp ;;
+  *)             echo "Usage: $0 {start|stop|restart|reload-tls|dhcp-fallback}"; exit 1 ;;
 esac
 exit 0
 """
@@ -471,6 +587,7 @@ def build_overlay(root_dir: str) -> list:
     init_bytes   = S99LIBRENODE_BOOT_SCRIPT.encode("utf-8")
     chrony_bytes = CHRONY_CONF.encode("utf-8")
     hook_bytes   = UDHCPC_DNS_NTP_HOOK.encode("utf-8")
+    ifplug_bytes = IFPLUGD_ACTION_SCRIPT.encode("utf-8")
 
     return [
         ("usr/bin/librenode_daemon",                        0o100755, daemon_bytes),
@@ -479,6 +596,8 @@ def build_overlay(root_dir: str) -> list:
         ("usr/share/librenode/index.html",                  0o100644, html_bytes),
         ("root/index.html",                                 0o100644, html_bytes),
         ("etc/chrony.conf",                                 0o100644, chrony_bytes),
+        ("etc/ifplugd",                                     0o040755, b""),
+        ("etc/ifplugd/ifplugd.action",                      0o100755, ifplug_bytes),
         ("usr/share/udhcpc",                                0o040755, b""),
         ("usr/share/udhcpc/default.script.d",               0o040755, b""),
         ("usr/share/udhcpc/default.script.d/90-librenode",  0o100755, hook_bytes),
@@ -591,7 +710,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description="Build bootable FAT32 SD card release zip for LibreNode")
     ap.add_argument("--board", choices=["libre", "plutoskyr2"], default="libre")
-    ap.add_argument("--version", default="v1.0.0")
+    ap.add_argument("--version", default="v1.1.0")
     ap.add_argument("upstream", help="Path to upstream Zynq-7020 Linux base zip or extracted dir containing sdimg/")
     ap.add_argument("output", nargs="?", default=None, help="Output .zip path")
     args = ap.parse_args()

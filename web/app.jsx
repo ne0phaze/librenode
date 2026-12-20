@@ -11,11 +11,13 @@ const NAV_SECTIONS = [
       ["allstar_rf",    "RF & Audio",         "rf"],
       ["allstar_links", "AllStar & EchoLink", "network"],
       ["allstar_dtmf",  "DTMF Controls",      "sliders"],
+      ["announcements", "Time & Weather",     "clock"],
     ],
   },
   {
     group: "Administration",
     items: [
+      ["network",  "Network & IP",    "globe"],
       ["security", "Security & Logs", "user"],
       ["guide",    "Quick Guide",     "book"],
     ],
@@ -27,6 +29,8 @@ const ROUTE_TITLES = {
   allstar_rf:    "RF & Audio",
   allstar_links: "AllStar & EchoLink",
   allstar_dtmf:  "DTMF Controls",
+  announcements: "Time & Weather",
+  network:       "Network & IP",
   security:      "Security & Logs",
   guide:         "Quick Guide",
 };
@@ -70,7 +74,11 @@ function QuickGuidePage() {
                     <tr><td className="mono"><b>*73</b></td><td>Disconnect all active links</td></tr>
                     <tr><td className="mono"><b>*33&lt;6-digit&gt;</b></td><td>Connect EchoLink node</td></tr>
                     <tr><td className="mono"><b>*55</b></td><td>Arm local RF audio parrot (record &amp; play back)</td></tr>
+                    <tr><td className="mono"><b>*70</b></td><td>Announce active link count over RF (CW)</td></tr>
                     <tr><td className="mono"><b>*80</b></td><td>Transmit hardware Morse CW station ID</td></tr>
+                    <tr><td className="mono"><b>*81</b></td><td>Speak local time over RF TX (voice / CW)</td></tr>
+                    <tr><td className="mono"><b>*82</b> / <b>*A1</b></td><td>Speak current node IPv4 address over RF TX (voice)</td></tr>
+                    <tr><td className="mono"><b>*83</b> / <b>*A2</b></td><td>Speak current weather report over RF TX (voice)</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -185,11 +193,16 @@ function Topbar({ onMenu, route, auth }) {
   );
 }
 
+function parseCurrentRoute() {
+  const h = (location.hash || "").replace(/^#\/?/, "").split("?")[0].trim();
+  if (ROUTE_TITLES[h]) return h;
+  const p = (location.pathname || "").replace(/^\/+/, "").split("/")[0].trim();
+  if (ROUTE_TITLES[p]) return p;
+  return "allstar_node";
+}
+
 function App() {
-  const [route, setRoute] = useA(() => {
-    const h = location.hash.replace("#", "");
-    return ROUTE_TITLES[h] ? h : "allstar_node";
-  });
+  const [route, setRoute] = useA(() => parseCurrentRoute());
   const [collapsed, setCollapsed] = useA(false);
   const [mobileNavOpen, setMobileNavOpen] = useA(false);
   const [isMobile, setIsMobile] = useA(() => (typeof window !== "undefined" ? window.innerWidth <= 820 : false));
@@ -230,7 +243,24 @@ function App() {
   };
 
   useAE(() => { refreshAuth(); }, []);
-  useAE(() => { location.hash = route; }, [route]);
+  useAE(() => {
+    const targetHash = "#" + route;
+    if (location.hash !== targetHash) {
+      location.hash = route;
+    }
+  }, [route]);
+  useAE(() => {
+    const onNav = () => {
+      const next = parseCurrentRoute();
+      setRoute((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener("hashchange", onNav);
+    window.addEventListener("popstate", onNav);
+    return () => {
+      window.removeEventListener("hashchange", onNav);
+      window.removeEventListener("popstate", onNav);
+    };
+  }, []);
 
   useAE(() => {
     const mq = window.matchMedia("(max-width: 820px)");
@@ -274,6 +304,8 @@ function App() {
       case "allstar_rf":    return <AllstarRfPage isAdmin={isAdmin} />;
       case "allstar_links": return <AllstarLinksPage isAdmin={isAdmin} />;
       case "allstar_dtmf":  return <AllstarDtmfPage isAdmin={isAdmin} />;
+      case "announcements": return <AnnouncementsPage isAdmin={isAdmin} canOperate={canOperate} />;
+      case "network":       return <NetworkPage isAdmin={isAdmin} />;
       case "security":      return <SecurityPage auth={auth} isAdmin={isAdmin} onAuthChanged={refreshAuth} />;
       case "guide":         return <QuickGuidePage />;
       default:              return <AllstarNodePage isAdmin={isAdmin} canOperate={canOperate} />;

@@ -13,7 +13,7 @@ GSM_SRCS := $(addprefix $(GSM_DIR)/src/, \
 GSM_CFLAGS := -O3 -I$(GSM_DIR)/inc -DSASR -DWAV49 -DNeedFunctionPrototypes=1
 GSM_HOST_OBJS := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_host/%.o,$(GSM_SRCS))
 GSM_ARM_OBJS  := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_arm/%.o,$(GSM_SRCS))
-ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/echolink_client.h sw/allstar_net.h
+ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_voice_prompts.h sw/allstar_lpc_synth.h sw/allstar_lpc_vocab.h sw/allstar_weather.h sw/echolink_client.h sw/allstar_net.h
 
 .PHONY: all host arm web verify verify-rtl verify-codecs verify-echolink verify-http release clean
 
@@ -69,8 +69,11 @@ verify-http: sim/librenode_daemon web/index.html
 	PID=$$!; trap 'kill $$PID 2>/dev/null || true; wait $$PID 2>/dev/null || true; rm -rf "$$TMPD"' EXIT; \
 	sleep 0.5; \
 	curl -sf http://127.0.0.1:18089/ | grep -q "<title>LibreNode</title>"; \
-	curl -sf http://127.0.0.1:18089/api/allstar/status | grep -q '"ok":true'; \
-	curl -sf http://127.0.0.1:18089/api/allstar/config | grep -q '"ok":true'; \
+	curl -sf http://127.0.0.1:18089/allstar_rf | grep -q "<title>LibreNode</title>"; \
+	curl -sf http://127.0.0.1:18089/announcements | grep -q "<title>LibreNode</title>"; \
+	curl -sf http://127.0.0.1:18089/network | grep -q "<title>LibreNode</title>"; \
+	curl -sf http://127.0.0.1:18089/api/allstar/status | grep -q '"tunable_if":true'; \
+	curl -sf http://127.0.0.1:18089/api/allstar/config | grep -q '"announce_ip_on_dhcp":true'; \
 	curl -sf http://127.0.0.1:18089/api/auth/status | grep -q '"is_https":false'; \
 	curl -sf http://127.0.0.1:18091/api/auth/status | grep -q '"is_https":true'; \
 	test "$$(curl -s -o /dev/null -w '%{http_code}' -H 'CF-Connecting-IP: 203.0.113.42' http://127.0.0.1:18089/api/allstar/status)" = "403"; \
@@ -85,6 +88,37 @@ verify-http: sim/librenode_daemon web/index.html
 		http://127.0.0.1:18091/api/auth/login | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])'); \
 	grep -qi 'Set-Cookie: librenode_auth=.*HttpOnly.*Secure' "$$LOGIN_HDR"; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/status | grep -q '"ok":true'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"rx_if_khz":-288,"tx_if_khz":384,"if_split_en":true,"announce_ip_on_dhcp":false}' \
+		http://127.0.0.1:18091/api/allstar/config | grep -q '"rx_if_khz":-288.0'; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/status | grep -q '"tx_if_khz":384.0'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"digits":"*82"}' http://127.0.0.1:18091/api/allstar/dtmf | grep -q 'IP (\*82)'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{}' http://127.0.0.1:18091/api/allstar/announce_ip | grep -q '(TalkiePCM)'; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/network | grep -q '"ip_voice_engine":"tmc0281"'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"eth_mode":"static","static_ip":"198.51.100.55","static_netmask":"255.255.255.0","static_gateway":"198.51.100.1","hostname":"librenode-test","dhcp_fallback_en":false,"announce_ip_on_dhcp":true,"ip_voice_engine":"voice"}' \
+		http://127.0.0.1:18091/api/admin/network | grep -q '"ip_voice_engine":"voice"'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{}' http://127.0.0.1:18091/api/allstar/announce_ip | grep -q '(Natural Voice)'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"time_voice_engine":"voice","wx_voice_engine":"tmc0281","parrot_feedback_en":false,"parrot_voice_engine":"voice","voice_speed_pct":120,"voice_word_gap_ms":40,"time_announce_en":true,"time_announce_mode":"half_hourly","time_tz_offset_min":-420,"wx_announce_en":true,"wx_source":"nws_metar","wx_station":"KSEA"}' \
+		http://127.0.0.1:18091/api/allstar/config | grep -q '"parrot_feedback_en":false'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"parrot_feedback_en":true,"parrot_voice_engine":"voice"}' \
+		http://127.0.0.1:18091/api/allstar/config | grep -q '"parrot_voice_engine":"voice"'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{}' http://127.0.0.1:18091/api/allstar/weather/refresh | grep -q '"valid":true'; \
+	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/weather | grep -q '"station":"KSEA"'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"include_weather":true}' http://127.0.0.1:18091/api/allstar/announce_time | grep -q '(Natural Voice) + WX'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{}' http://127.0.0.1:18091/api/allstar/announce_weather | grep -q '(TalkiePCM)'; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"digits":"*83"}' http://127.0.0.1:18091/api/allstar/dtmf | grep -q 'Weather (\*83)'; \
+	grep -q 'DHCP_FALLBACK=0' "$$TMPD/dhcp_fallback.conf"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d '{"eth_mode":"static","static_ip":"not-an-ip","static_netmask":"255.255.255.0"}' http://127.0.0.1:18091/api/admin/network)" = "400"; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/https | grep -q '"ok":true'; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/admin/ntp | grep -q '"pool.ntp.org"'; \
 	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \

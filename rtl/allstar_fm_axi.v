@@ -110,7 +110,7 @@ module allstar_fm_axi (
 );
 
     localparam [31:0] MAGIC_VAL   = 32'h41534C46; // "ASLF"
-    localparam [31:0] VERSION_VAL = 32'h00010100; // v1.1 (+192 kHz Fs/8 Low-IF RX/TX)
+    localparam [31:0] VERSION_VAL = 32'h00010200; // v1.2 (Tunable signed 32-bit Low-IF RX/TX NCO)
 
     // ------------------------------------------------------------------------
     // Configuration registers (AXI clock domain, static/slowly changing -> synced to iq_clk)
@@ -129,6 +129,8 @@ module allstar_fm_axi (
     reg [31:0] reg_beep_ctrl;
     reg [31:0] reg_cw_inc;
     reg [31:0] reg_cw_ctrl;
+    reg signed [31:0] reg_rx_if_inc;
+    reg signed [31:0] reg_tx_if_inc;
 
     // Toggle CDC pulses from AXI -> iq_clk for one-shot triggers
     reg        axi_beep_tog;
@@ -281,6 +283,7 @@ module allstar_fm_axi (
         .en        (core_en_iq),
         .bw_narrow (bw_narrow_iq),
         .low_if_en (low_if_en_iq),
+        .rx_if_inc (reg_rx_if_inc),
         .re_in     (rx_sel_i),
         .im_in     (rx_sel_q),
         .strobe_in (rx_sel_v),
@@ -412,6 +415,7 @@ module allstar_fm_axi (
         .ptt_voice_en     (ptt_req_iq),
         .preemph_en       (preemph_en_iq),
         .low_if_en        (low_if_en_iq),
+        .tx_if_inc        (reg_tx_if_inc),
         .dev_gain         (reg_rx_gain_dev[31:16]),
         .tx_iq_scale      (reg_tx_iq_scale[15:0]),
         .dac_rd_req       (dac_rd_req),
@@ -546,6 +550,8 @@ module allstar_fm_axi (
             reg_beep_ctrl    <= {1'b0, 15'd4000, 16'd100};
             reg_cw_inc       <= 32'd71582788;           // 800 Hz @ 48 kSPS
             reg_cw_ctrl      <= {2'b00, 6'd0, 8'd32, 16'd60};
+            reg_rx_if_inc    <= 32'sh2000_0000;         // +192 kHz (Fs/8) default tunable RX Low-IF
+            reg_tx_if_inc    <= 32'sh2000_0000;         // +192 kHz (Fs/8) default tunable TX Low-IF
 
             axi_beep_tog     <= 1'b0;
             axi_cw_trig_tog  <= 1'b0;
@@ -648,6 +654,8 @@ module allstar_fm_axi (
                                 dtmf_rd_gray_ax <= bin2gray5(dtmf_wr_bin_ax);
                             end
                         end
+                        6'h19: reg_rx_if_inc <= w_data_reg;
+                        6'h1A: reg_tx_if_inc <= w_data_reg;
                         default: ;
                     endcase
                 end
@@ -697,6 +705,8 @@ module allstar_fm_axi (
                     6'h14: s_axi_rdata <= reg_beep_ctrl;
                     6'h15: s_axi_rdata <= reg_cw_inc;
                     6'h16: s_axi_rdata <= reg_cw_ctrl;
+                    6'h19: s_axi_rdata <= reg_rx_if_inc;
+                    6'h1A: s_axi_rdata <= reg_tx_if_inc;
                     default: s_axi_rdata <= 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin

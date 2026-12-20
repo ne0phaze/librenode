@@ -44,6 +44,8 @@
 #define ASL_REG_CW_CTRL       (0x58 / 4)
 #define ASL_REG_CW_CHAR       (0x5C / 4)
 #define ASL_REG_FIFO_CLR      (0x60 / 4)
+#define ASL_REG_RX_IF_INC     (0x64 / 4)
+#define ASL_REG_TX_IF_INC     (0x68 / 4)
 
 typedef struct {
     int                fd;
@@ -117,6 +119,47 @@ static uint32_t asl_ctcss_coeff_q15(double freq_hz) {
 static uint32_t asl_dds_inc_48k(double freq_hz) {
     if (freq_hz < 10.0) freq_hz = 10.0;
     return (uint32_t)llround((freq_hz / 48000.0) * 4294967296.0);
+}
+
+static uint32_t asl_if_inc_1536k(double if_hz) {
+    if (if_hz < -500000.0) if_hz = -500000.0;
+    if (if_hz >  500000.0) if_hz =  500000.0;
+    return (uint32_t)(int32_t)llround((if_hz / 1536000.0) * 4294967296.0);
+}
+
+static void allstar_fpga_eff_if_hz(const AllstarFpga* f, const AllstarConfig* c,
+                                   long long* out_rx_hz, long long* out_tx_hz,
+                                   int* out_low_if_en) {
+    long long rx_hz = 0, tx_hz = 0;
+    int low_if = 0;
+    if (f && c) {
+        if (f->version >= 0x00010200U) {
+            double r = c->rx_if_khz;
+            double t = c->if_split_en ? c->tx_if_khz : c->rx_if_khz;
+            if (r < -500.0) r = -500.0;
+            if (r >  500.0) r =  500.0;
+            if (t < -500.0) t = -500.0;
+            if (t >  500.0) t =  500.0;
+            rx_hz = llround(r * 1000.0);
+            tx_hz = llround(t * 1000.0);
+            low_if = (llabs(rx_hz) >= 500LL || llabs(tx_hz) >= 500LL) ? 1 : 0;
+            if (!low_if) { rx_hz = 0; tx_hz = 0; }
+        } else if (f->version >= 0x00010100U && c->low_if_en) {
+            rx_hz = 192000LL;
+            tx_hz = 192000LL;
+            low_if = 1;
+        }
+    }
+    if (out_rx_hz) *out_rx_hz = rx_hz;
+    if (out_tx_hz) *out_tx_hz = tx_hz;
+    if (out_low_if_en) *out_low_if_en = low_if;
+}
+
+static long long asl_calc_rf_bw_hz(long long if_hz) {
+    long long bw = 2LL * llabs(if_hz) + 200000LL;
+    if (bw < 200000LL)  bw = 200000LL;
+    if (bw > 1500000LL) bw = 1500000LL;
+    return bw;
 }
 
 static void allstar_rf_mute(void) {
@@ -237,7 +280,7 @@ static int allstar_fpga_open(AllstarFpga* f, uint32_t base, int force_sim) {
     f->base = base;
     if (force_sim || base == 0) {
         f->sim_mode = 1;
-        f->version  = 0x00010000U;
+        f->version  = 0x00010200U;
         f->sim_rssi = 320;
         f->sim_noise = 1100;
         return 0;
@@ -348,27 +391,27 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     if (!f || !c) return;
 
     // 1. Configure AD9363A clocks, LO frequencies, bandwidth, and RX gain (when on hardware)
-    //    FPGA v1.1+ (version >= 0x00010100) runs +/-192 kHz (Fs/8) Low-IF on both RX and TX:
-    //    RX_LO = f_rx - 192 kHz places AD9363A RX DC offset / BBDC notch / 1/f noise into an
-    //    exact 3rd-order CIC infinite null (-67 dB buzz elimination!), and TX_LO = f_tx - 192 kHz
-    //    places AD9363A TX LO leakage 192 kHz outside the HT's FM passband!
-    int use_low_if = (!f->sim_mode && f->version >= 0x00010100U && c->low_if_en) ? 1 : 0;
+    //    FPGA v1.2+ (0x00010200) supports arbitrary signed RX & TX Low-IF (-500..+500 kHz);
+    //    FPGA v1.1  (0x00010100) supports fixed +192 kHz (Fs/8) Low-IF or Zero-IF.
+    //    ADI AD9361 analytic I/Q: f_rf = f_lo + f_bb, so LO = f_rf - if_hz.
+    long long rx_if_hz = 0, tx_if_hz = 0;
+    int use_low_if = 0;
+    allstar_fpga_eff_if_hz(f, c, &rx_if_hz, &tx_if_hz, &use_low_if);
     if (!f->sim_mode) {
         char buf[64];
         asl_ad9361_ensure_1536k();
-        const char* rf_bw = use_low_if ? "600000" : "200000";
-        (void)asl_sysfs_write("in_voltage_rf_bandwidth", rf_bw);
-        (void)asl_sysfs_write("out_voltage_rf_bandwidth", rf_bw);
+        snprintf(buf, sizeof(buf), "%lld", asl_calc_rf_bw_hz(rx_if_hz));
+        (void)asl_sysfs_write("in_voltage_rf_bandwidth", buf);
+        snprintf(buf, sizeof(buf), "%lld", asl_calc_rf_bw_hz(tx_if_hz));
+        (void)asl_sysfs_write("out_voltage_rf_bandwidth", buf);
         if (!f->ptt_state) {
             (void)asl_sysfs_write("out_altvoltage0_RX_LO_powerdown", "0");
             f->rx_lo_pd_active = 0;
         }
 
         double trim = 1.0 + (c->ppm_trim * 1e-6);
-        long long if_off_hz = use_low_if ? 192000LL : 0LL;
-        // ADI AD9361 analytic I/Q: f_rf = f_lo + f_bb, so +192 kHz FPGA Low-IF needs LO = f_rf - 192 kHz
-        long long rx_hz = llround(c->rx_freq_mhz * 1e6 * trim) - if_off_hz;
-        long long tx_hz = llround(c->tx_freq_mhz * 1e6 * trim) - if_off_hz;
+        long long rx_hz = llround(c->rx_freq_mhz * 1e6 * trim) - rx_if_hz;
+        long long tx_hz = llround(c->tx_freq_mhz * 1e6 * trim) - tx_if_hz;
         snprintf(buf, sizeof(buf), "%lld", rx_hz);
         (void)asl_sysfs_write("out_altvoltage0_RX_LO_frequency", buf);
         snprintf(buf, sizeof(buf), "%lld", tx_hz);
@@ -433,6 +476,10 @@ static void allstar_fpga_apply_config(AllstarFpga* f, const AllstarConfig* c) {
     f->regs[ASL_REG_DTMF_TH]      = 15000U;
     f->regs[ASL_REG_BEEP_INC]     = asl_dds_inc_48k((double)(c->courtesy_hz > 200 ? c->courtesy_hz : 880));
     f->regs[ASL_REG_CW_INC]       = asl_dds_inc_48k((double)(c->cw_hz > 200 ? c->cw_hz : 800));
+    if (f->version >= 0x00010200U) {
+        f->regs[ASL_REG_RX_IF_INC] = asl_if_inc_1536k((double)rx_if_hz);
+        f->regs[ASL_REG_TX_IF_INC] = asl_if_inc_1536k((double)tx_if_hz);
+    }
     f->regs[ASL_REG_CTRL]         = ctrl;
 }
 
@@ -442,11 +489,11 @@ static int allstar_fpga_check_and_heal(AllstarFpga* f, const AllstarConfig* c) {
     if (!f || !c || f->sim_mode || f->ptt_state) return 0;
     long long cur_fs = 0, cur_rx = 0, cur_tx = 0;
     if (asl_sysfs_read_ll("in_voltage_sampling_frequency", &cur_fs) != 0) return 0;
-    int use_low_if = (f->version >= 0x00010100U && c->low_if_en) ? 1 : 0;
+    long long rx_if_hz = 0, tx_if_hz = 0;
+    allstar_fpga_eff_if_hz(f, c, &rx_if_hz, &tx_if_hz, NULL);
     double trim = 1.0 + (c->ppm_trim * 1e-6);
-    long long if_off_hz = use_low_if ? 192000LL : 0LL;
-    long long exp_rx = llround(c->rx_freq_mhz * 1e6 * trim) - if_off_hz;
-    long long exp_tx = llround(c->tx_freq_mhz * 1e6 * trim) - if_off_hz;
+    long long exp_rx = llround(c->rx_freq_mhz * 1e6 * trim) - rx_if_hz;
+    long long exp_tx = llround(c->tx_freq_mhz * 1e6 * trim) - tx_if_hz;
     int ok_rx = (asl_sysfs_read_ll("out_altvoltage0_RX_LO_frequency", &cur_rx) == 0);
     int ok_tx = (asl_sysfs_read_ll("out_altvoltage1_TX_LO_frequency", &cur_tx) == 0);
     int bad_fs = (llabs(cur_fs - 1536000LL) > 1000LL);

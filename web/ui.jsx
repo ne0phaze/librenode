@@ -28,9 +28,9 @@ function Pill({ tone = "muted", dot = false, children, title, className = "", st
   );
 }
 
-function Field({ label, hint, children }) {
+function Field({ label, hint, children, className = "", style }) {
   return (
-    <div className="field">
+    <div className={`field${className ? ` ${className}` : ""}`} style={style}>
       {label && <label className="field-label">{label}</label>}
       {children}
       {hint && <span className="field-hint">{hint}</span>}

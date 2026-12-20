@@ -68,6 +68,9 @@ const ALLSTAR_MACRO_ACTIONS = [
   { id: "parrot_test",       label: "Arm Local RF Audio Parrot" },
   { id: "cw_id",             label: "Transmit Hardware CW Station ID" },
   { id: "announce_status",   label: "Announce Active Link Count (CW)" },
+  { id: "announce_ip",       label: "Speak Node IP Address (Voice)" },
+  { id: "announce_time",     label: "Speak Local Time (Voice)" },
+  { id: "announce_weather",  label: "Speak Current Weather (Voice)" },
   { id: "toggle_tx_inhibit", label: "Toggle RF TX Safety Inhibit" },
 ];
 
@@ -175,12 +178,32 @@ function AllstarNodePage({ isAdmin, canOperate }) {
   const rxPlEnabled = !!(cfg && Number(cfg.rx_ctcss_hz || 0) > 50);
   const txPlEnabled = !!(cfg && Number(cfg.tx_ctcss_hz || 0) > 50);
   const inboundAllowed = !!(cfg && cfg.allstar_allow_inbound !== false);
+  const cwIdEnabled = !!(cfg && cfg.cw_id_en);
+  const parrotFeedbackOn = !!(cfg && cfg.parrot_feedback_en !== false);
 
   const toggleInbound = async () => {
     if (!isAdmin || !cfg) return;
     const next = !inboundAllowed;
     await doPost("/api/allstar/config", { allstar_allow_inbound: next },
       next ? "Incoming AllStar node connections ALLOWED" : "Incoming AllStar node connections BLOCKED (outbound only)");
+    loadConfig();
+  };
+
+  const toggleCwId = async () => {
+    if (!isAdmin || !cfg) return;
+    const next = !cwIdEnabled;
+    await doPost("/api/allstar/config", { cw_id_en: next },
+      next ? "CW ID enabled (announces on keyup & periodically during activity — silent when idle)"
+           : "Automatic CW ID turned OFF");
+    loadConfig();
+  };
+
+  const toggleParrotFeedback = async () => {
+    if (!isAdmin || !cfg) return;
+    const next = !parrotFeedbackOn;
+    await doPost("/api/allstar/config", { parrot_feedback_en: next },
+      next ? "Local Parrot (*55) voice feedback ON (55553-style audio & deviation report)"
+           : "Local Parrot (*55) voice feedback OFF (pure audio loopback only)");
     loadConfig();
   };
 
@@ -231,7 +254,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
       } else {
         if (j.links !== undefined) setStatus(j);
         else loadStatus();
-        if (okMsg) setMsg(okMsg);
+        if (j.message || okMsg) setMsg(j.message || okMsg);
       }
     } catch (e) {
       setActErr("Request failed — check AllStar daemon connection.");
@@ -305,7 +328,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
         >
           <div className="asl-meter-grid">
             <div style={{ padding: 12, borderRadius: 10, background: "var(--surface-2, rgba(255,255,255,0.03))", border: "1px solid var(--border)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", marginBottom: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: "0.78rem", marginBottom: 6 }}>
                 <span className="dim">RF Carrier S-Meter</span>
                 <b className="mono">{rssiDbm.toFixed(1)} dBm</b>
               </div>
@@ -322,7 +345,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
             </div>
 
             <div style={{ padding: 12, borderRadius: 10, background: "var(--surface-2, rgba(255,255,255,0.03))", border: "1px solid var(--border)" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", marginBottom: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: "0.78rem", marginBottom: 6 }}>
                 <span className="dim">Peak FM Deviation (0–5 kHz)</span>
                 <b className="mono">{devKhz.toFixed(2)} kHz</b>
               </div>
@@ -428,6 +451,24 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                   >
                     {inboundAllowed ? "Inbound: ON" : "Inbound: OFF"}
                   </button>
+                  <button
+                    type="button"
+                    className={`btn sm ${cwIdEnabled ? "primary" : "ghost"}`}
+                    disabled={busy}
+                    onClick={toggleCwId}
+                    title="Auto CW Station ID: announces on keyup and periodically during active keyups only — completely silent when idle"
+                  >
+                    {cwIdEnabled ? "CW ID: KEYUP" : "CW ID: OFF"}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn sm ${parrotFeedbackOn ? "primary" : "ghost"}`}
+                    disabled={busy}
+                    onClick={toggleParrotFeedback}
+                    title="Speak 55553-style audio level &amp; FM deviation report after local *55 parrot playback (Off = pure loopback only)"
+                  >
+                    {parrotFeedbackOn ? "Parrot Report: ON" : "Parrot Report: OFF"}
+                  </button>
                 </>
               )}
               <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/cw_id", {}, "Triggered Hardware CW ID")}>
@@ -438,6 +479,15 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               </button>
               <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/test_tone", {}, "Sent Courtesy Test Beep")}>
                 Test Beep
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/announce_time", { include_weather: false }, "Speaking local time (*81)")} title="Speak local time over RF TX (*81)">
+                Time (*81)
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/announce_weather", {}, "Speaking current weather (*83)")} title="Fetch &amp; speak current weather over RF TX (*83)">
+                Weather (*83)
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => doPost("/api/allstar/announce_ip", {}, "Speaking node IP (*82)")} title="Speak active IPv4 address over RF TX (*82)">
+                IP (*82)
               </button>
               {(() => {
                 const carrierOn = !!(status && status.test_carrier_active);
@@ -643,7 +693,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
 // 2. RF, Simplex Frequency, Squelch, PL/DCS, Audio & CW ID Settings
 // ============================================================================
 function AllstarRfPage({ isAdmin }) {
-  const { cfg, setCfg, loadConfig } = useAllstarState(0);
+  const { cfg, setCfg, status, err: loadErr, loadConfig } = useAllstarState(2000);
   const [form, setForm] = useAslS(null);
   const [simplex, setSimplex] = useAslS(true);
   const [busy, setBusy] = useAslS(false);
@@ -655,7 +705,15 @@ function AllstarRfPage({ isAdmin }) {
 
   useAslE(() => {
     if (cfg && !form) {
-      setForm({ ...cfg });
+      const defIf = (cfg.rx_if_khz !== undefined && cfg.rx_if_khz !== null) ? Number(cfg.rx_if_khz) : (cfg.low_if_en !== false ? 192 : 0);
+      const defTxIf = (cfg.tx_if_khz !== undefined && cfg.tx_if_khz !== null) ? Number(cfg.tx_if_khz) : defIf;
+      setForm({
+        ...cfg,
+        rx_if_khz: defIf,
+        tx_if_khz: defTxIf,
+        if_split_en: !!cfg.if_split_en,
+        announce_ip_on_dhcp: cfg.announce_ip_on_dhcp !== false,
+      });
       setSimplex(Math.abs(Number(cfg.rx_freq_mhz) - Number(cfg.tx_freq_mhz)) < 0.0001);
       if (Number(cfg.rx_ctcss_hz || 0) > 50) lastRxPlRef.current = Number(cfg.rx_ctcss_hz);
       if (Number(cfg.tx_ctcss_hz || 0) > 50) lastTxPlRef.current = Number(cfg.tx_ctcss_hz);
@@ -663,11 +721,60 @@ function AllstarRfPage({ isAdmin }) {
   }, [cfg]);
 
   if (!form) {
-    return <div className="page"><Card title="RF &amp; Audio Configuration" className="span-12"><div className="dim">Loading AllStar RF configuration...</div></Card></div>;
+    return (
+      <div className="page">
+        <Card title="RF &amp; Audio Configuration" className="span-12">
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span className="dim">{loadErr ? `Failed to load RF config: ${loadErr}` : "Loading AllStar RF configuration..."}</span>
+            {loadErr && <button type="button" className="btn ghost sm" onClick={loadConfig}>Retry</button>}
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   const rxPlOn = Number(form.rx_ctcss_hz || 0) > 50;
   const txPlOn = Number(form.tx_ctcss_hz || 0) > 50;
+  const IF_PRESETS_KHZ = [-384, -288, -192, -96, 0, 96, 192, 288, 384, 480];
+  const clampIf = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(-500, Math.min(500, Math.round(n * 2) / 2));
+  };
+  const rxIfKhz = clampIf(form.rx_if_khz !== undefined ? form.rx_if_khz : (form.low_if_en !== false ? 192 : 0));
+  const txIfKhz = form.if_split_en ? clampIf(form.tx_if_khz !== undefined ? form.tx_if_khz : rxIfKhz) : rxIfKhz;
+  const ppmFactor = 1.0 + (Number(form.ppm_trim || 0) * 1e-6);
+  const rxLoMhz = Number(form.rx_freq_mhz || 0) * ppmFactor - rxIfKhz / 1000.0;
+  const txFreqEff = simplex ? Number(form.rx_freq_mhz || 0) : Number(form.tx_freq_mhz || 0);
+  const txLoMhz = txFreqEff * ppmFactor - txIfKhz / 1000.0;
+  const calcRfBwKhz = (ifk) => Math.max(200, Math.min(1500, Math.round(2 * Math.abs(ifk) + 200)));
+  const isCicNull = (ifk) => Math.abs(ifk) > 0 && Math.abs(Math.round(ifk * 10) % 480) === 0;
+  const setRxIf = (val) => {
+    const v = clampIf(val);
+    setForm((p) => {
+      const nextTx = p.if_split_en ? clampIf(p.tx_if_khz) : v;
+      return { ...p, rx_if_khz: v, tx_if_khz: nextTx, low_if_en: (Math.abs(v) > 0.01 || Math.abs(nextTx) > 0.01) };
+    });
+  };
+  const setTxIf = (val) => {
+    const v = clampIf(val);
+    setForm((p) => ({ ...p, tx_if_khz: v, low_if_en: (Math.abs(clampIf(p.rx_if_khz)) > 0.01 || Math.abs(v) > 0.01) }));
+  };
+  const triggerAnnounceIp = async () => {
+    setBusy(true); setMsg(""); setErr("");
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/announce_ip", {
+        method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}"
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+      else setMsg(j.message || "Triggered RF IP announcement (*82).");
+    } catch (e) {
+      setErr("Failed to trigger IP announcement.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const upd = (k, v) => setForm((p) => {
     const n = { ...p, [k]: v };
@@ -900,12 +1007,6 @@ function AllstarRfPage({ isAdmin }) {
             <Field label="Crystal PPM Trim" hint="Fine LO offset (-25 to +25 ppm)">
               <input type="number" step="0.1" min="-25" max="25" className="inp mono" value={form.ppm_trim} onChange={(e) => upd("ppm_trim", parseFloat(e.target.value) || 0)} disabled={!isAdmin} />
             </Field>
-            <Field label="AD9363A IF Architecture" hint="192 kHz Low-IF removes Zero-IF DC/PL buzz">
-              <select className="inp" value={form.low_if_en !== false ? "192" : "0"} onChange={(e) => upd("low_if_en", e.target.value === "192")} disabled={!isAdmin}>
-                <option value="192">+192 kHz Low-IF (Fs/8, Recommended)</option>
-                <option value="0">0 kHz Zero-IF (Direct Conversion)</option>
-              </select>
-            </Field>
             <Field label="Simplex VCO Isolation" hint="Powers down RX LO during simplex TX (<500 kHz split) to stop dual-VCO pulling on 70cm">
               <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", paddingTop: 6 }}>
                 <input type="checkbox" checked={form.simplex_rx_lo_pd !== false} onChange={(e) => upd("simplex_rx_lo_pd", e.target.checked)} disabled={!isAdmin} />
@@ -919,11 +1020,146 @@ function AllstarRfPage({ isAdmin }) {
               </label>
             </Field>
           </div>
+
+          <div style={{ marginTop: 14, padding: "12px 14px", borderRadius: 10, background: "var(--inset)", border: "1px solid var(--border)", display: "grid", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "0.88rem" }}>AD9363A IF Architecture &amp; LO Offset Tuning</div>
+                <div className="dim" style={{ fontSize: "0.75rem" }}>
+                  Shift digital NCO IF (-500 to +500 kHz) to move AD9363A RX/TX LO away from 70cm integer-boundary spurs while keeping RF channel exact
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <Pill tone={rxIfKhz === 0 ? "warn" : (isCicNull(rxIfKhz) ? "ok" : "muted")} dot>
+                  {rxIfKhz === 0 ? "Zero-IF" : (isCicNull(rxIfKhz) ? "CIC Null (k×48k)" : "Off-Grid NCO")}
+                </Pill>
+                {status && (
+                  <Pill tone={status.tunable_if ? "ok" : "warn"}>
+                    {status.tunable_if ? "FPGA v1.2 Tunable IF" : "FPGA v1.1 (0 / +192k only)"}
+                  </Pill>
+                )}
+              </div>
+            </div>
+
+            {status && status.tunable_if === false && (
+              <div style={{ padding: "8px 10px", borderRadius: 8, background: "rgba(245,158,11,0.12)", border: "1px solid rgba(245,158,11,0.35)", fontSize: "0.78rem", color: "var(--warn)" }}>
+                Loaded FPGA bitstream ({status.fpga_version || "v1.1"}) supports only 0 kHz or +192 kHz IF. Flash the v1.2+ <code>system_top.bin</code> and cold-reboot to enable full -500 to +500 kHz IF tuning.
+              </div>
+            )}
+
+            <div style={{ display: "grid", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <span style={{ fontSize: "0.8rem", fontWeight: 600, minWidth: 112 }}>
+                  {form.if_split_en ? "RX IF Offset" : "RX / TX IF Offset"}
+                </span>
+                <input
+                  type="range"
+                  min="-500"
+                  max="500"
+                  step="1"
+                  style={{ flex: "1 1 180px", minWidth: 140 }}
+                  value={rxIfKhz}
+                  onChange={(e) => setRxIf(parseFloat(e.target.value))}
+                  disabled={!isAdmin}
+                />
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <input
+                    type="number"
+                    min="-500"
+                    max="500"
+                    step="0.5"
+                    className="inp mono"
+                    style={{ width: 92 }}
+                    value={rxIfKhz}
+                    onChange={(e) => setRxIf(parseFloat(e.target.value))}
+                    disabled={!isAdmin}
+                  />
+                  <span className="dim mono" style={{ fontSize: "0.78rem" }}>kHz</span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="dim" style={{ fontSize: "0.74rem", marginRight: 4 }}>CIC Nulls:</span>
+                {IF_PRESETS_KHZ.map((p) => {
+                  const active = Math.abs(rxIfKhz - p) < 0.05;
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      className={`btn sm mono ${active ? "primary" : "ghost"}`}
+                      style={{ padding: "3px 7px", fontSize: "0.74rem" }}
+                      disabled={!isAdmin}
+                      onClick={() => setRxIf(p)}
+                    >
+                      {p > 0 ? `+${p}` : `${p}`}k
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", paddingTop: 4 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.8rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={!!form.if_split_en}
+                    onChange={(e) => {
+                      const on = e.target.checked;
+                      setForm((p) => ({ ...p, if_split_en: on, tx_if_khz: on ? clampIf(p.tx_if_khz) : clampIf(p.rx_if_khz) }));
+                    }}
+                    disabled={!isAdmin}
+                  />
+                  <span>Split RX / TX IF (independent TX LO offset)</span>
+                </label>
+                {isAdmin && (
+                  <button type="button" className="btn primary sm" disabled={busy} onClick={() => save()}>
+                    {busy ? "Applying..." : "Apply IF Live"}
+                  </button>
+                )}
+              </div>
+
+              {form.if_split_en && (
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", paddingTop: 6, borderTop: "1px dashed var(--border)" }}>
+                  <span style={{ fontSize: "0.8rem", fontWeight: 600, minWidth: 112 }}>TX IF Offset</span>
+                  <input
+                    type="range"
+                    min="-500"
+                    max="500"
+                    step="1"
+                    style={{ flex: "1 1 180px", minWidth: 140 }}
+                    value={txIfKhz}
+                    onChange={(e) => setTxIf(parseFloat(e.target.value))}
+                    disabled={!isAdmin}
+                  />
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <input
+                      type="number"
+                      min="-500"
+                      max="500"
+                      step="0.5"
+                      className="inp mono"
+                      style={{ width: 92 }}
+                      value={txIfKhz}
+                      onChange={(e) => setTxIf(parseFloat(e.target.value))}
+                      disabled={!isAdmin}
+                    />
+                    <span className="dim mono" style={{ fontSize: "0.78rem" }}>kHz</span>
+                    <button type="button" className="btn ghost sm" disabled={!isAdmin} onClick={() => setTxIf(rxIfKhz)}>Match RX</button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: "0.78rem", paddingTop: 6, borderTop: "1px solid var(--border)" }} className="mono">
+              <span><span className="dim">RX LO:</span> <b>{rxLoMhz.toFixed(4)} MHz</b></span>
+              <span><span className="dim">TX LO:</span> <b>{txLoMhz.toFixed(4)} MHz</b></span>
+              <span><span className="dim">RF BW:</span> <b>{calcRfBwKhz(rxIfKhz)} kHz</b>{form.if_split_en && calcRfBwKhz(txIfKhz) !== calcRfBwKhz(rxIfKhz) ? ` / TX ${calcRfBwKhz(txIfKhz)} kHz` : ""}</span>
+            </div>
+          </div>
         </Card>
 
         <Card title="Hardware Squelch, CTCSS (PL) &amp; DCS (FPGA DSP)" sub="Independent RX (HT -> Node) and TX (Node -> HT) PL tone gating in Zynq-7020 FPGA" className="span-6">
           <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "8px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+            <div className="asl-toggle-row">
               <div>
                 <div style={{ fontWeight: 600, fontSize: "0.84rem" }}>RX PL Gate (HT → Node)</div>
                 <div className="dim" style={{ fontSize: "0.74rem" }}>
@@ -941,7 +1177,7 @@ function AllstarRfPage({ isAdmin }) {
                 {rxPlOn ? "RX PL: ON" : "RX PL: OFF"}
               </button>
             </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "8px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+            <div className="asl-toggle-row">
               <div>
                 <div style={{ fontWeight: 600, fontSize: "0.84rem" }}>TX PL Encode (Node → HT)</div>
                 <div className="dim" style={{ fontSize: "0.74rem" }}>
@@ -1030,11 +1266,16 @@ function AllstarRfPage({ isAdmin }) {
             <Field label="CW Station ID Text (max 32 chars)">
               <input type="text" maxLength={32} className="inp mono" value={form.cw_id_text} onChange={(e) => upd("cw_id_text", e.target.value.toUpperCase())} disabled={!isAdmin} />
             </Field>
-            <Field label="CW Interval (sec) / WPM">
+            <Field label="CW Interval (sec) / WPM" hint="Repeats only during active keyups — silent when idle">
               <div style={{ display: "flex", gap: 8 }}>
                 <input type="number" min="60" max="900" className="inp mono" value={form.cw_id_interval_sec} onChange={(e) => upd("cw_id_interval_sec", Number(e.target.value) || 600)} disabled={!isAdmin} />
-                <input type="number" min="12" max="32" className="inp mono" style={{ width: 80 }} value={form.cw_wpm} onChange={(e) => upd("cw_wpm", Number(e.target.value) || 20)} disabled={!isAdmin} />
+                <input type="number" min="12" max="32" className="inp mono" style={{ width: 80, flexShrink: 0 }} value={form.cw_wpm} onChange={(e) => upd("cw_wpm", Number(e.target.value) || 20)} disabled={!isAdmin} />
               </div>
+            </Field>
+            <Field label="IP Announcement Voice Engine (*82 / DHCP)" hint="Independent from Time &amp; Weather engines (configured under Time &amp; Weather)">
+              <select className="inp" value={form.ip_voice_engine || form.voice_engine || "tmc0281"} onChange={(e) => upd("ip_voice_engine", e.target.value)} disabled={!isAdmin}>
+                {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
+              </select>
             </Field>
           </div>
           <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginTop: 12 }}>
@@ -1050,9 +1291,28 @@ function AllstarRfPage({ isAdmin }) {
             <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }}>
               <input type="checkbox" checked={!!form.courtesy_en} onChange={(e) => upd("courtesy_en", e.target.checked)} disabled={!isAdmin} /> Courtesy Beep
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }}>
-              <input type="checkbox" checked={!!form.cw_id_en} onChange={(e) => upd("cw_id_en", e.target.checked)} disabled={!isAdmin} /> Periodic CW ID
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }} title="Announces CW ID on keyup and periodically during active keyups only — silent when idle">
+              <input type="checkbox" checked={!!form.cw_id_en} onChange={(e) => upd("cw_id_en", e.target.checked)} disabled={!isAdmin} /> CW ID on Keyup (Idle Silent)
             </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }}>
+              <input type="checkbox" checked={form.announce_ip_on_dhcp !== false} onChange={(e) => upd("announce_ip_on_dhcp", e.target.checked)} disabled={!isAdmin} /> Auto-Announce IP on DHCP Lease
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }} title="Speak 55553-style audio level &amp; deviation report after local *55 parrot playback (uncheck for pure loopback)">
+              <input type="checkbox" checked={form.parrot_feedback_en !== false} onChange={(e) => upd("parrot_feedback_en", e.target.checked)} disabled={!isAdmin} /> Parrot Voice Report (*55)
+            </label>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginTop: 12, padding: "8px 10px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.8rem" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span className="dim">Node IP:</span>
+              <b className="mono">{(status && status.ip_addr) ? status.ip_addr : "—"}</b>
+              {status && status.ip_iface && <span className="dim mono">({status.ip_iface})</span>}
+              {status && status.dhcp_fallback && <Pill tone="warn">DHCP Fallback</Pill>}
+            </div>
+            {isAdmin && (
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={triggerAnnounceIp}>
+                Announce IP over RF (*82)
+              </button>
+            )}
           </div>
         </Card>
 
@@ -1441,6 +1701,53 @@ function AllstarLinksPage({ isAdmin }) {
             </div>
           )}
         </Card>
+        <Card title="Ethernet DHCP Fallback &amp; RF IP Announcement" sub="Automatic static-IP to DHCP fallback on new LANs + RF IP query (*82 / *A1)" className="span-6">
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "8px 10px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.82rem" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="dim">Active IP:</span>
+                <b className="mono">{(status && status.ip_addr) ? status.ip_addr : "—"}</b>
+                {status && status.ip_iface && <span className="dim mono">({status.ip_iface})</span>}
+                {status && status.dhcp_fallback && <Pill tone="warn" dot>DHCP Fallback Active</Pill>}
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true); setMsg(""); setErr("");
+                    try {
+                      const r = await fetch(aslApiBase() + "/api/allstar/announce_ip", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
+                      const j = await r.json().catch(() => ({}));
+                      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+                      else setMsg(j.message || "Triggered RF IP announcement (*82).");
+                    } catch (e) { setErr("Failed to announce IP."); }
+                    finally { setBusy(false); }
+                  }}
+                >
+                  Announce IP (*82)
+                </button>
+              )}
+            </div>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: "0.84rem", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={form.announce_ip_on_dhcp !== false}
+                onChange={(e) => {
+                  const val = e.target.checked;
+                  setForm((p) => ({ ...p, announce_ip_on_dhcp: val }));
+                  if (isAdmin) saveCreds({ announce_ip_on_dhcp: val });
+                }}
+                disabled={!isAdmin || busy}
+              />
+              <span><b>Auto-Announce IP over RF TX on DHCP Lease</b></span>
+            </label>
+            <div className="dim" style={{ fontSize: "0.76rem", lineHeight: 1.5 }}>
+              Configure Ethernet DHCP / Static IP and Auto DHCP Fallback under <a href="#network" style={{ color: "var(--accent)" }}>Network &amp; IP</a>. When enabled above, LibreNode speaks the leased IPv4 address over RF TX on new DHCP leases. Dial <b className="mono">*82</b> or <b className="mono">*A1</b> on your handheld anytime to hear the current IP.
+            </div>
+          </div>
+        </Card>
       </div>
     </div>
   );
@@ -1450,7 +1757,7 @@ function AllstarLinksPage({ isAdmin }) {
 // 4. Hardware DTMF Tone Actions & Custom Macro Editor
 // ============================================================================
 function AllstarDtmfPage({ isAdmin }) {
-  const { cfg, setCfg } = useAllstarState(0);
+  const { cfg, setCfg, err: loadErr, loadConfig } = useAllstarState(0);
   const [form, setForm] = useAslS(null);
   const [pinInput, setPinInput] = useAslS("");
   const [newCode, setNewCode] = useAslS("*55");
@@ -1465,31 +1772,17 @@ function AllstarDtmfPage({ isAdmin }) {
     if (cfg && !form) setForm({ ...cfg });
   }, [cfg]);
 
-  const loadProxies = async () => {
-    try {
-      const r = await fetch(aslApiBase() + "/api/allstar/echolink/proxies", { cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false) });
-      const j = await r.json().catch(() => ({}));
-      if (j && j.ok) {
-        setElProxies(j.proxies || []);
-        setElProxyTotal(j.total_ready || 0);
-      }
-    } catch (e) {}
-  };
-
-  const scanProxies = async () => {
-    setScanBusy(true); setShowProxies(true);
-    try {
-      await fetch(aslApiBase() + "/api/allstar/echolink/scan_proxies", { method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}" });
-      setTimeout(() => { loadProxies(); setScanBusy(false); }, 2500);
-    } catch (e) { setScanBusy(false); }
-  };
-
-  useAslE(() => {
-    if (showProxies) loadProxies();
-  }, [showProxies]);
-
   if (!form) {
-    return <div className="page"><Card title="DTMF Commands &amp; Macros" className="span-12"><div className="dim">Loading DTMF configuration...</div></Card></div>;
+    return (
+      <div className="page">
+        <Card title="DTMF Commands &amp; Macros" className="span-12">
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span className="dim">{loadErr ? `Failed to load DTMF config: ${loadErr}` : "Loading DTMF configuration..."}</span>
+            {loadErr && <button type="button" className="btn ghost sm" onClick={loadConfig}>Retry</button>}
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   const save = async (override = null) => {
@@ -1561,11 +1854,15 @@ function AllstarDtmfPage({ isAdmin }) {
             </label>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <input type="checkbox" checked={!!form.dtmf_allow_status} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_status: e.target.checked }))} disabled={!isAdmin} />
-              Allow Status &amp; Time (<span className="mono">*70 / *81</span>)
+              Allow Status, Time, IP &amp; WX (<span className="mono">*70 / *81 / *82 / *83</span>)
             </label>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <input type="checkbox" checked={!!form.dtmf_allow_cwid} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_cwid: e.target.checked }))} disabled={!isAdmin} />
               Allow Forced CW ID (<span className="mono">*80</span>)
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={form.announce_ip_on_dhcp !== false} onChange={(e) => setForm((p) => ({ ...p, announce_ip_on_dhcp: e.target.checked }))} disabled={!isAdmin} />
+              Auto-Announce IP over TX on DHCP Lease
             </label>
           </div>
           {isAdmin && (
@@ -1628,4 +1925,978 @@ function AllstarDtmfPage({ isAdmin }) {
   );
 }
 
-Object.assign(window, { AllstarNodePage, AllstarRfPage, AllstarLinksPage, AllstarDtmfPage });
+// ============================================================================
+// 5. Network, Ethernet DHCP / Static IP, Auto DHCP Fallback & USB Wi-Fi
+// ============================================================================
+function NetworkPage({ isAdmin }) {
+  const [net, setNet] = useAslS(null);
+  const [form, setForm] = useAslS(null);
+  const [wifi, setWifi] = useAslS(null);
+  const [wifiSsid, setWifiSsid] = useAslS("");
+  const [wifiPsk, setWifiPsk] = useAslS("");
+  const [busy, setBusy] = useAslS(false);
+  const [msg, setMsg] = useAslS("");
+  const [err, setErr] = useAslS("");
+
+  const loadNet = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/admin/network", {
+        cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false)
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        setNet(j);
+        setForm({
+          eth_mode: j.eth_mode || "dhcp",
+          static_ip: j.static_ip || "",
+          static_netmask: j.static_netmask || "255.255.255.0",
+          static_gateway: j.static_gateway || "",
+          hostname: j.hostname || "librenode",
+          dhcp_fallback_en: j.dhcp_fallback_en !== false,
+          announce_ip_on_dhcp: j.announce_ip_on_dhcp !== false,
+          ip_voice_engine: j.ip_voice_engine || j.voice_engine || "tmc0281",
+        });
+        setErr("");
+      } else {
+        setErr(j.error || `HTTP ${r.status}`);
+      }
+    } catch (e) {
+      setErr("Failed to load network settings.");
+    }
+  };
+
+  const loadWifi = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/wifi", {
+        cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false)
+      });
+      const j = await r.json().catch(() => null);
+      if (r.ok && j && j.ok) setWifi(j);
+    } catch (e) {}
+  };
+
+  useAslE(() => { loadNet(); loadWifi(); }, []);
+
+  if (!isAdmin) {
+    return (
+      <div className="page">
+        <Card title="Network &amp; IP Configuration" className="span-12">
+          <div className="dim">Administrator privileges are required to view or change Ethernet / DHCP / Static IP settings.</div>
+        </Card>
+      </div>
+    );
+  }
+
+  if (!form) {
+    return (
+      <div className="page">
+        <Card title="Network &amp; IP Configuration" className="span-12">
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span className="dim">{err ? `Failed to load network settings: ${err}` : "Loading network configuration..."}</span>
+            {err && <button type="button" className="btn ghost sm" onClick={loadNet}>Retry</button>}
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  const saveNet = async (applyNow = false) => {
+    setBusy(true); setMsg(""); setErr("");
+    try {
+      const r = await fetch(aslApiBase() + "/api/admin/network", {
+        method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true),
+        body: JSON.stringify({ ...form, apply_now: applyNow })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setErr(j.error || `HTTP ${r.status}`);
+      } else {
+        setMsg(applyNow
+          ? "Network configuration saved & applying to eth0 now (reconnect at the new IP if changed)."
+          : "Network configuration saved to persistent storage (Auto DHCP Fallback & RF Voice Announce updated immediately; Ethernet IP applies on next reboot or click Save & Apply Now).");
+        if (!applyNow) loadNet();
+      }
+    } catch (e) {
+      setErr("Failed to save network configuration.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const announceIpNow = async () => {
+    setBusy(true); setMsg(""); setErr("");
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/announce_ip", {
+        method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}"
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+      else setMsg(j.message || "Speaking current IPv4 address over RF TX (*82).");
+    } catch (e) {
+      setErr("Failed to trigger RF IP announcement.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveWifi = async () => {
+    setBusy(true); setMsg(""); setErr("");
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/wifi", {
+        method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true),
+        body: JSON.stringify({ ssid: wifiSsid, psk: wifiPsk })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+      else { setWifi(j); setWifiPsk(""); setMsg("Updated USB Wi-Fi configuration."); }
+    } catch (e) { setErr("Wi-Fi update failed."); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="page">
+      <div className="grid">
+        <Card
+          title="Live Network Status"
+          sub="Active Ethernet / LAN IPv4 interface, link carrier, and RF voice IP query (*82 / *A1)"
+          className="span-12"
+          right={
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={loadNet}>Refresh</button>
+              <button type="button" className="btn primary sm" disabled={busy} onClick={announceIpNow}>Speak IP over RF (*82)</button>
+            </div>
+          }
+        >
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+            <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div className="dim" style={{ fontSize: "0.72rem" }}>Active IPv4 ({(net && net.active_iface) || "eth0"})</div>
+              <div className="mono" style={{ fontSize: "1rem", fontWeight: 700, marginTop: 2 }}>{(net && net.active_ip) || "—"}</div>
+            </div>
+            <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div className="dim" style={{ fontSize: "0.72rem" }}>Subnet Mask / Gateway</div>
+              <div className="mono" style={{ fontSize: "0.84rem", fontWeight: 600, marginTop: 4 }}>
+                {(net && net.active_netmask) || "—"} · {(net && net.active_gateway) || "—"}
+              </div>
+            </div>
+            <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div className="dim" style={{ fontSize: "0.72rem" }}>Ethernet Link &amp; MAC</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                <Pill tone={net && net.eth_carrier ? "ok" : "muted"} dot>{net && net.eth_carrier ? "Link Up" : "No Carrier"}</Pill>
+                <span className="mono dim" style={{ fontSize: "0.75rem" }}>{(net && net.eth_mac) || "—"}</span>
+              </div>
+            </div>
+            <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+              <div className="dim" style={{ fontSize: "0.72rem" }}>Configured Mode</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                <Pill tone={net && net.dhcp_fallback_active ? "warn" : "ok"} dot>
+                  {net && net.dhcp_fallback_active ? "DHCP Fallback Active" : (net && net.eth_mode === "static" ? "Static IP" : "DHCP")}
+                </Pill>
+              </div>
+            </div>
+          </div>
+        </Card>
+
+        <Card title="Ethernet (eth0) DHCP / Static IP &amp; Auto DHCP Fallback" sub="Persisted in U-Boot environment (ipaddr_eth / netmask_eth / gateway_eth) &amp; /boot/librenode/dhcp_fallback.conf" className="span-12">
+          <div className="form-grid">
+            <Field label="Ethernet IPv4 Mode" hint="Choose Automatic DHCP or Static IP">
+              <select
+                className="inp"
+                value={form.eth_mode}
+                onChange={(e) => setForm((p) => ({ ...p, eth_mode: e.target.value }))}
+                disabled={busy}
+              >
+                <option value="dhcp">DHCP (Automatic IP from Router)</option>
+                <option value="static">Static IPv4 Address</option>
+              </select>
+            </Field>
+            <Field label="Device Hostname" hint="1–32 letters, digits, or hyphens">
+              <input
+                type="text"
+                className="inp mono"
+                maxLength={32}
+                placeholder="librenode"
+                value={form.hostname}
+                onChange={(e) => setForm((p) => ({ ...p, hostname: e.target.value.replace(/[^A-Za-z0-9-]/g, "") }))}
+                disabled={busy}
+              />
+            </Field>
+            {form.eth_mode === "static" && (
+              <>
+                <Field label="Static IPv4 Address" hint="e.g. 192.168.1.50">
+                  <input
+                    type="text"
+                    className="inp mono"
+                    placeholder="192.168.1.50"
+                    value={form.static_ip}
+                    onChange={(e) => setForm((p) => ({ ...p, static_ip: e.target.value.trim() }))}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label="Subnet Mask" hint="e.g. 255.255.255.0">
+                  <input
+                    type="text"
+                    className="inp mono"
+                    placeholder="255.255.255.0"
+                    value={form.static_netmask}
+                    onChange={(e) => setForm((p) => ({ ...p, static_netmask: e.target.value.trim() }))}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label="Default Gateway" hint="Router IPv4 (used to verify LAN reachability for DHCP fallback)">
+                  <input
+                    type="text"
+                    className="inp mono"
+                    placeholder="192.168.1.1"
+                    value={form.static_gateway}
+                    onChange={(e) => setForm((p) => ({ ...p, static_gateway: e.target.value.trim() }))}
+                    disabled={busy}
+                  />
+                </Field>
+              </>
+            )}
+          </div>
+
+          <div style={{ display: "grid", gap: 10, marginTop: 14, padding: "12px 14px", borderRadius: 10, background: "var(--inset)", border: "1px solid var(--border)" }}>
+            <label style={{ display: "inline-flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                style={{ marginTop: 3 }}
+                checked={!!form.dhcp_fallback_en}
+                onChange={(e) => setForm((p) => ({ ...p, dhcp_fallback_en: e.target.checked }))}
+                disabled={busy}
+              />
+              <span>
+                <b>Enable Automatic DHCP Fallback (when Static IP is configured)</b>
+                <div className="dim" style={{ fontSize: "0.76rem", marginTop: 2 }}>
+                  On boot or Ethernet cable replug, LibreNode checks whether your Static IP gateway responds (ICMP ping + ARP). If unreachable on a foreign LAN, it automatically acquires a DHCP lease — and if no DHCP server responds (e.g. direct laptop Ethernet cable), it cleanly restores your Static IP.
+                </div>
+              </span>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "flex-start", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                style={{ marginTop: 3 }}
+                checked={!!form.announce_ip_on_dhcp}
+                onChange={(e) => setForm((p) => ({ ...p, announce_ip_on_dhcp: e.target.checked }))}
+                disabled={busy}
+              />
+              <span>
+                <b>Auto-Speak IP Address over RF TX on DHCP Lease</b>
+                <div className="dim" style={{ fontSize: "0.76rem", marginTop: 2 }}>
+                  Speaks the newly leased IPv4 address over RF TX whenever a new DHCP lease is obtained (and respects TX Inhibit). You can also dial <span className="mono"><b>*82</b></span> or <span className="mono"><b>*A1</b></span> on your handheld anytime to hear the active IP.
+                </div>
+              </span>
+            </label>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", paddingTop: 8, borderTop: "1px dashed var(--border)" }}>
+              <span style={{ fontSize: "0.82rem", fontWeight: 600 }}>IP Voice Engine (*82 / DHCP):</span>
+              <select
+                className="inp"
+                style={{ flex: "1 1 240px", maxWidth: 380 }}
+                value={form.ip_voice_engine || "tmc0281"}
+                onChange={(e) => setForm((p) => ({ ...p, ip_voice_engine: e.target.value }))}
+                disabled={busy}
+              >
+                {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
+              </select>
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={busy}
+                onClick={async () => {
+                  await saveNet(false);
+                  await announceIpNow();
+                }}
+              >
+                Save &amp; Test IP (*82)
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14, alignItems: "center" }}>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => saveNet(false)}>
+              {busy ? "Saving..." : "Save Network Settings"}
+            </button>
+            <button type="button" className="btn ghost" disabled={busy} onClick={() => saveNet(true)}>
+              Save &amp; Apply Live to eth0
+            </button>
+            <span className="dim" style={{ fontSize: "0.76rem" }}>
+              Tip: NTP server configuration is under <a href="#security" style={{ color: "var(--accent)" }}>Security &amp; Logs</a>.
+            </span>
+          </div>
+          {msg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{msg}</Pill></div>}
+          {err && <div style={{ marginTop: 10 }}><Pill tone="bad" dot>{err}</Pill></div>}
+        </Card>
+
+        <Card title="USB Wi-Fi Adapter (wlan0)" sub="Optional plug-in USB Wi-Fi dongle (WPA2) for portable hotspot operation" className="span-12">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+            <Pill tone={wifi && wifi.present ? "ok" : "muted"} dot>{wifi && wifi.present ? "wlan0 Detected" : "No USB Wi-Fi Dongle"}</Pill>
+            {wifi && wifi.ssid && <Pill tone="info">SSID: {wifi.ssid}</Pill>}
+            {wifi && wifi.ip && <Pill tone="ok" className="mono">{wifi.ip}</Pill>}
+          </div>
+          <div className="asl-connect-row" style={{ marginBottom: 0 }}>
+            <input type="text" className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} />
+            <input type="password" className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
+            <button type="button" className="btn primary sm" disabled={busy || !wifiSsid} onClick={saveWifi}>Connect Wi-Fi</button>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 6. Time, Weather & Speech Cadence Announcements (#announcements)
+// ============================================================================
+const ASL_VOICE_ENGINES = [
+  { id: "tmc0281", label: "TalkiePCM TMS5220 (Retro Aviation / Speak & Spell)" },
+  { id: "voice",   label: "Natural Spoken Voice (8 kHz G.711 µ-law)" },
+  { id: "cw",      label: "Hardware Morse CW (FPGA)" },
+];
+
+const ASL_TZ_PRESETS = [
+  { label: "UTC / Greenwich (UTC+0)", min: 0 },
+  { label: "US Eastern — EDT (UTC-4)", min: -240 },
+  { label: "US Eastern — EST / Central — CDT (UTC-5)", min: -300 },
+  { label: "US Central — CST / Mountain — MDT (UTC-6)", min: -360 },
+  { label: "US Mountain — MST / Pacific — PDT (UTC-7)", min: -420 },
+  { label: "US Pacific — PST / Alaska — AKDT (UTC-8)", min: -480 },
+  { label: "Alaska — AKST (UTC-9)", min: -540 },
+  { label: "Hawaii — HST (UTC-10)", min: -600 },
+  { label: "UK / BST or Central Europe CET (UTC+1)", min: 60 },
+  { label: "Central Europe CEST (UTC+2)", min: 120 },
+  { label: "Japan / Korea (UTC+9)", min: 540 },
+  { label: "Australia Eastern AEST (UTC+10)", min: 600 },
+];
+
+function AnnouncementsPage({ isAdmin, canOperate }) {
+  const { cfg, setCfg, err: loadErr, loadConfig } = useAllstarState(0);
+  const [form, setForm] = useAslS(null);
+  const [wx, setWx] = useAslS(null);
+  const [busy, setBusy] = useAslS(false);
+  const [wxBusy, setWxBusy] = useAslS(false);
+  const [msg, setMsg] = useAslS("");
+  const [err, setErr] = useAslS("");
+
+  const loadWx = async () => {
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/weather", {
+        cache: "no-store", credentials: "same-origin", headers: aslAuthHeaders(false)
+      });
+      const j = await r.json().catch(() => null);
+      if (r.ok && j && j.ok) setWx(j);
+    } catch (_) {}
+  };
+
+  useAslE(() => {
+    loadWx();
+    const t = setInterval(loadWx, 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  useAslE(() => {
+    if (cfg && !form) {
+      const defEng = cfg.voice_engine || "tmc0281";
+      setForm({
+        ip_voice_engine: cfg.ip_voice_engine || defEng,
+        time_voice_engine: cfg.time_voice_engine || defEng,
+        wx_voice_engine: cfg.wx_voice_engine || defEng,
+        parrot_feedback_en: cfg.parrot_feedback_en !== false,
+        parrot_voice_engine: cfg.parrot_voice_engine || "voice",
+        voice_speed_pct: Number(cfg.voice_speed_pct || 105),
+        voice_word_gap_ms: Number(cfg.voice_word_gap_ms || 55),
+        time_announce_en: !!cfg.time_announce_en,
+        time_announce_mode: cfg.time_announce_mode || "hourly",
+        time_announce_minute: Number(cfg.time_announce_minute || 0),
+        time_announce_interval_min: Number(cfg.time_announce_interval_min || 60),
+        time_use_24h: !!cfg.time_use_24h,
+        time_tz_offset_min: Number(cfg.time_tz_offset_min || 0),
+        time_quiet_start_hr: Number(cfg.time_quiet_start_hr ?? 22),
+        time_quiet_end_hr: Number(cfg.time_quiet_end_hr ?? 7),
+        wx_announce_en: !!cfg.wx_announce_en,
+        wx_with_time_en: cfg.wx_with_time_en !== false,
+        wx_announce_interval_min: Number(cfg.wx_announce_interval_min || 60),
+        wx_source: cfg.wx_source || "nws_metar",
+        wx_station: cfg.wx_station || "KSEA",
+        wx_lat: Number(cfg.wx_lat ?? 47.6062),
+        wx_lon: Number(cfg.wx_lon ?? -122.3321),
+        wx_custom_url: cfg.wx_custom_url || "",
+        wx_metric: !!cfg.wx_metric,
+      });
+    }
+  }, [cfg]);
+
+  const buildPayload = (f) => ({
+    ip_voice_engine: f.ip_voice_engine || "tmc0281",
+    time_voice_engine: f.time_voice_engine || "tmc0281",
+    wx_voice_engine: f.wx_voice_engine || "tmc0281",
+    parrot_feedback_en: !!f.parrot_feedback_en,
+    parrot_voice_engine: f.parrot_voice_engine || "voice",
+    voice_speed_pct: Math.max(65, Math.min(150, Math.round(Number(f.voice_speed_pct || 105)))),
+    voice_word_gap_ms: Math.max(15, Math.min(250, Math.round(Number(f.voice_word_gap_ms || 55)))),
+    time_announce_en: !!f.time_announce_en,
+    time_announce_mode: f.time_announce_mode || "hourly",
+    time_announce_minute: Math.max(0, Math.min(59, Math.round(Number(f.time_announce_minute || 0)))),
+    time_announce_interval_min: Math.max(5, Math.min(1440, Math.round(Number(f.time_announce_interval_min || 60)))),
+    time_use_24h: !!f.time_use_24h,
+    time_tz_offset_min: Math.max(-720, Math.min(840, Math.round(Number(f.time_tz_offset_min || 0)))),
+    time_quiet_start_hr: Math.max(0, Math.min(23, Math.round(Number(f.time_quiet_start_hr ?? 22)))),
+    time_quiet_end_hr: Math.max(0, Math.min(23, Math.round(Number(f.time_quiet_end_hr ?? 7)))),
+    wx_announce_en: !!f.wx_announce_en,
+    wx_with_time_en: !!f.wx_with_time_en,
+    wx_announce_interval_min: Math.max(15, Math.min(1440, Math.round(Number(f.wx_announce_interval_min || 60)))),
+    wx_source: f.wx_source || "nws_metar",
+    wx_station: String(f.wx_station || "").trim(),
+    wx_lat: Number(f.wx_lat || 0),
+    wx_lon: Number(f.wx_lon || 0),
+    wx_custom_url: String(f.wx_custom_url || "").trim(),
+    wx_metric: !!f.wx_metric,
+  });
+
+  const saveAll = async (silent = false) => {
+    if (!form || !isAdmin) return true;
+    setBusy(true);
+    if (!silent) { setMsg(""); setErr(""); }
+    try {
+      const r = await fetch(aslApiBase() + "/api/allstar/config", {
+        method: "POST", credentials: "same-origin",
+        headers: aslAuthHeaders(true), body: JSON.stringify(buildPayload(form))
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) { setErr(j.error || `HTTP ${r.status}`); return false; }
+      setCfg(j);
+      if (!silent) setMsg("Saved Time, Weather & Speech Cadence settings.");
+      setTimeout(loadWx, 600);
+      return true;
+    } catch (_) {
+      setErr("Failed to save announcement settings.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refreshWxNow = async () => {
+    setWxBusy(true); setMsg(""); setErr("");
+    try {
+      if (isAdmin && form) {
+        const ok = await saveAll(true);
+        if (!ok) { setWxBusy(false); return; }
+      }
+      const r = await fetch(aslApiBase() + "/api/allstar/weather/refresh", {
+        method: "POST", credentials: "same-origin", headers: aslAuthHeaders(true), body: "{}"
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+      else {
+        setWx(j);
+        if (j.valid) setMsg(`Weather updated (${j.station || j.source_used}): ${j.summary}`);
+        else setErr(j.error || "Weather fetch returned no data.");
+      }
+    } catch (_) { setErr("Failed to fetch weather."); }
+    finally { setWxBusy(false); }
+  };
+
+  const triggerTest = async (endpoint, bodyObj, label) => {
+    setBusy(true); setMsg(""); setErr("");
+    try {
+      if (isAdmin && form) {
+        const ok = await saveAll(true);
+        if (!ok) { setBusy(false); return; }
+      }
+      const r = await fetch(aslApiBase() + endpoint, {
+        method: "POST", credentials: "same-origin",
+        headers: aslAuthHeaders(true), body: JSON.stringify(bodyObj || {})
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) setErr(j.error || `HTTP ${r.status}`);
+      else { setMsg(j.message || `Triggered ${label}.`); loadWx(); }
+    } catch (_) { setErr(`Failed to trigger ${label}.`); }
+    finally { setBusy(false); }
+  };
+
+  if (!form) {
+    return (
+      <div className="page">
+        <Card title="Time, Weather &amp; Voice Announcements" className="span-12">
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span className="dim">{loadErr ? `Failed to load announcement config: ${loadErr}` : "Loading announcement settings..."}</span>
+            {loadErr && <button type="button" className="btn ghost sm" onClick={loadConfig}>Retry</button>}
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  const fmtHour = (h) => `${String(h).padStart(2, "0")}:00`;
+  const spdLabel = form.voice_speed_pct <= 85 ? "Slow" : form.voice_speed_pct <= 102 ? "Standard" : form.voice_speed_pct <= 118 ? "Crisp ATIS" : "Brisk";
+  const tzMatched = ASL_TZ_PRESETS.some((p) => p.min === Number(form.time_tz_offset_min));
+  const wxAgeMin = (wx && wx.fetched_ts > 0) ? Math.max(0, Math.round((Date.now() / 1000 - wx.fetched_ts) / 60)) : null;
+  const engShort = (v) => v === "voice" ? "Natural Voice" : (v === "cw" ? "Morse CW" : "TalkiePCM");
+
+  return (
+    <div className="page">
+      <div className="grid">
+        {/* Card 1: Speech Cadence & Quick Tests (Independent Engines Configured Per Feature Below) */}
+        <Card
+          title="Speech Cadence &amp; Quick RF Tests"
+          sub="Adjust speaking pace &amp; word pause for spoken engines — Time, Weather, and IP each have their own independent voice engine"
+          className="span-12"
+          right={(canOperate || isAdmin) ? (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button type="button" className="btn primary sm" disabled={busy} onClick={() => triggerTest("/api/allstar/announce_time", { include_weather: false }, "Time (*81)")}>
+                Speak Time (*81)
+              </button>
+              <button type="button" className="btn primary sm" disabled={busy} onClick={() => triggerTest("/api/allstar/announce_weather", {}, "Weather (*83)")}>
+                Speak Weather (*83)
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => triggerTest("/api/allstar/announce_time", { include_weather: true }, "Time + Weather")}>
+                Time + Weather
+              </button>
+              <button type="button" className="btn ghost sm" disabled={busy} onClick={() => triggerTest("/api/allstar/announce_ip", {}, "IP (*82)")}>
+                Speak IP (*82)
+              </button>
+            </div>
+          ) : null}
+        >
+          {msg && <div style={{ marginBottom: 12 }}><Pill tone="ok" dot>{msg}</Pill></div>}
+          {err && <div style={{ marginBottom: 12 }}><Pill tone="bad" dot>{err}</Pill></div>}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+            <Pill tone="info" dot>Time Engine: {engShort(form.time_voice_engine)}</Pill>
+            <Pill tone="info" dot>Weather Engine: {engShort(form.wx_voice_engine)}</Pill>
+            <Pill tone={form.parrot_feedback_en ? "ok" : "muted"} dot>Parrot (*55): {form.parrot_feedback_en ? engShort(form.parrot_voice_engine) : "Muted"}</Pill>
+            <Pill tone="muted" dot>IP Engine: {engShort(form.ip_voice_engine)}</Pill>
+          </div>
+          <div className="asl-form-grid">
+            <Field label={`Speech Speed / Cadence: ${form.voice_speed_pct}% (${spdLabel})`} hint="65% slower/deliberate · 105% crisp ATIS · 150% rapid (pitch preserved)">
+              <input
+                type="range"
+                min={65}
+                max={150}
+                step={5}
+                value={form.voice_speed_pct}
+                onChange={(e) => setForm((p) => ({ ...p, voice_speed_pct: Number(e.target.value) }))}
+                disabled={!isAdmin || busy}
+              />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                {[
+                  ["Slow 80%", 80],
+                  ["Normal 100%", 100],
+                  ["Crisp 105%", 105],
+                  ["Brisk 120%", 120],
+                  ["Fast 135%", 135],
+                ].map(([lbl, v]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={`btn sm ${form.voice_speed_pct === v ? "primary" : "ghost"}`}
+                    disabled={!isAdmin || busy}
+                    onClick={() => setForm((p) => ({ ...p, voice_speed_pct: v }))}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </Field>
+            <Field label={`Word Pause Gap: ${form.voice_word_gap_ms} ms`} hint="Silence inserted between spoken words (15–250 ms)">
+              <input
+                type="range"
+                min={15}
+                max={250}
+                step={5}
+                value={form.voice_word_gap_ms}
+                onChange={(e) => setForm((p) => ({ ...p, voice_word_gap_ms: Number(e.target.value) }))}
+                disabled={!isAdmin || busy}
+              />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                {[
+                  ["Tight 25ms", 25],
+                  ["Crisp 55ms", 55],
+                  ["Relaxed 110ms", 110],
+                  ["Deliberate 180ms", 180],
+                ].map(([lbl, v]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className={`btn sm ${form.voice_word_gap_ms === v ? "primary" : "ghost"}`}
+                    disabled={!isAdmin || busy}
+                    onClick={() => setForm((p) => ({ ...p, voice_word_gap_ms: v }))}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </Field>
+          </div>
+        </Card>
+
+        {/* Card 2: Scheduled Time Announcements */}
+        <Card title="Time Announcements (*81)" sub="Independent voice engine, schedule, clock format, timezone, and quiet hours" className="span-6">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12, alignItems: "center" }}>
+            <Pill tone="info" dot>Node Clock: {(wx && wx.local_time) ? wx.local_time : "—"}</Pill>
+            {wx && wx.in_quiet_hours && <Pill tone="warn" dot>Quiet Hours Active</Pill>}
+          </div>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, marginBottom: 14, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!form.time_announce_en}
+              onChange={(e) => setForm((p) => ({ ...p, time_announce_en: e.target.checked }))}
+              disabled={!isAdmin || busy}
+            />
+            <b>Enable Scheduled Time Announcements</b>
+          </label>
+
+          <div className="asl-form-grid">
+            <Field label="Time Voice Engine" style={{ gridColumn: "1 / -1" }} hint="Standalone engine for Time (*81 &amp; scheduled) — completely separate from Weather &amp; IP">
+              <select
+                className="inp"
+                value={form.time_voice_engine}
+                onChange={(e) => setForm((p) => ({ ...p, time_voice_engine: e.target.value }))}
+                disabled={!isAdmin || busy}
+              >
+                {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
+              </select>
+            </Field>
+
+            <Field label="When to Announce (Schedule)">
+              <select
+                className="inp"
+                value={form.time_announce_mode}
+                onChange={(e) => setForm((p) => ({ ...p, time_announce_mode: e.target.value }))}
+                disabled={!isAdmin || busy}
+              >
+                <option value="hourly">Hourly at Specific Minute (:MM)</option>
+                <option value="half_hourly">Half-Hourly (:00 and :30)</option>
+                <option value="interval">Every N Minutes (Custom Interval)</option>
+              </select>
+            </Field>
+
+            {form.time_announce_mode === "hourly" && (
+              <Field label="Minute of Hour (0–59)" hint="0 = top of the hour (:00), 30 = bottom of the hour (:30)">
+                <input
+                  type="number"
+                  className="inp mono"
+                  min={0}
+                  max={59}
+                  value={form.time_announce_minute}
+                  onChange={(e) => setForm((p) => ({ ...p, time_announce_minute: Number(e.target.value) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+
+            {form.time_announce_mode === "interval" && (
+              <Field label="Repeat Every (Minutes)" hint="5 to 1440 minutes (e.g. 15, 30, 60, 120)">
+                <input
+                  type="number"
+                  className="inp mono"
+                  min={5}
+                  max={1440}
+                  value={form.time_announce_interval_min}
+                  onChange={(e) => setForm((p) => ({ ...p, time_announce_interval_min: Number(e.target.value) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+
+            <Field label="Clock Format">
+              <select
+                className="inp"
+                value={form.time_use_24h ? "24" : "12"}
+                onChange={(e) => setForm((p) => ({ ...p, time_use_24h: e.target.value === "24" }))}
+                disabled={!isAdmin || busy}
+              >
+                <option value="12">12-Hour (e.g. 6 05 PM / 7 O'Clock AM)</option>
+                <option value="24">24-Hour Military (e.g. 18 05 Hours / Greenwich)</option>
+              </select>
+            </Field>
+
+            <Field label="Timezone Preset">
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <select
+                  className="inp"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={tzMatched ? String(form.time_tz_offset_min) : "custom"}
+                  onChange={(e) => {
+                    if (e.target.value !== "custom") {
+                      setForm((p) => ({ ...p, time_tz_offset_min: Number(e.target.value) }));
+                    }
+                  }}
+                  disabled={!isAdmin || busy}
+                >
+                  {ASL_TZ_PRESETS.map((z) => (
+                    <option key={z.min} value={String(z.min)}>{z.label}</option>
+                  ))}
+                  {!tzMatched && <option value="custom">Custom ({form.time_tz_offset_min} min)</option>}
+                </select>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={busy}
+                    onClick={() => setForm((p) => ({ ...p, time_tz_offset_min: -(new Date().getTimezoneOffset()) }))}
+                  >
+                    Use My TZ
+                  </button>
+                )}
+              </div>
+            </Field>
+
+            <Field label="Manual UTC Offset (minutes)" hint="e.g. -480 = UTC-8 (PST), -420 = UTC-7 (PDT), 0 = UTC">
+              <input
+                type="number"
+                className="inp mono"
+                min={-720}
+                max={840}
+                step={15}
+                value={form.time_tz_offset_min}
+                onChange={(e) => setForm((p) => ({ ...p, time_tz_offset_min: Number(e.target.value) }))}
+                disabled={!isAdmin || busy}
+              />
+            </Field>
+
+            <Field label="Quiet Hours Start" hint="Equal start &amp; end disables quiet hours">
+              <select
+                className="inp mono"
+                value={form.time_quiet_start_hr}
+                onChange={(e) => setForm((p) => ({ ...p, time_quiet_start_hr: Number(e.target.value) }))}
+                disabled={!isAdmin || busy}
+              >
+                {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{fmtHour(h)}</option>)}
+              </select>
+            </Field>
+
+            <Field label="Quiet Hours End" hint="Announcements resume at this hour">
+              <select
+                className="inp mono"
+                value={form.time_quiet_end_hr}
+                onChange={(e) => setForm((p) => ({ ...p, time_quiet_end_hr: Number(e.target.value) }))}
+                disabled={!isAdmin || busy}
+              >
+                {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{fmtHour(h)}</option>)}
+              </select>
+            </Field>
+          </div>
+        </Card>
+
+        {/* Card 3: Weather Announcements & Source Selector */}
+        <Card title="Weather Announcements &amp; Source (*83 / *A2)" sub="Choose a built-in zero-key weather feed or enter a manual HTTP/HTTPS JSON/METAR source" className="span-6">
+          <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", marginBottom: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <Pill tone={wx && wx.valid ? "ok" : (wx && wx.error ? "bad" : "muted")} dot>
+                  {wx && wx.valid ? `Live: ${wx.station || wx.source_used}` : (wx && wx.fetching ? "Fetching..." : "Not Fetched")}
+                </Pill>
+                {wxAgeMin !== null && wx && wx.valid && (
+                  <span className="dim" style={{ fontSize: "0.75rem" }}>{wxAgeMin === 0 ? "Just now" : `${wxAgeMin}m ago`}</span>
+                )}
+              </div>
+              {(canOperate || isAdmin) && (
+                <button type="button" className="btn ghost sm" disabled={wxBusy || busy} onClick={refreshWxNow}>
+                  {wxBusy ? "Fetching..." : "Fetch Weather Now"}
+                </button>
+              )}
+            </div>
+            <div className="mono" style={{ fontSize: "0.84rem", marginTop: 8 }}>
+              {(wx && wx.valid && wx.summary) ? wx.summary : (wx && wx.error ? `Error: ${wx.error}` : "Click Fetch Weather Now or enable scheduled weather to pull live observations.")}
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gap: 8, marginBottom: 12 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={!!form.wx_announce_en}
+                onChange={(e) => setForm((p) => ({ ...p, wx_announce_en: e.target.checked }))}
+                disabled={!isAdmin || busy}
+              />
+              <b>Enable Scheduled Weather Announcements</b>
+            </label>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={!!form.wx_with_time_en}
+                onChange={(e) => setForm((p) => ({ ...p, wx_with_time_en: e.target.checked }))}
+                disabled={!isAdmin || busy || !form.wx_announce_en}
+              />
+              <span>Speak Weather right after Scheduled Time announcements</span>
+            </label>
+          </div>
+
+          <div className="asl-form-grid">
+            <Field label="Weather Voice Engine" style={{ gridColumn: "1 / -1" }} hint="Standalone engine for Weather (*83 / *A2 &amp; scheduled) — completely separate from Time &amp; IP">
+              <select
+                className="inp"
+                value={form.wx_voice_engine}
+                onChange={(e) => setForm((p) => ({ ...p, wx_voice_engine: e.target.value }))}
+                disabled={!isAdmin || busy}
+              >
+                {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
+              </select>
+            </Field>
+
+            <Field label="Weather Source">
+              <select
+                className="inp"
+                value={form.wx_source}
+                onChange={(e) => setForm((p) => ({ ...p, wx_source: e.target.value }))}
+                disabled={!isAdmin || busy}
+              >
+                <option value="nws_metar">AviationWeather.gov METAR (ICAO Airport)</option>
+                <option value="open_meteo">Open-Meteo (Latitude / Longitude)</option>
+                <option value="wttr">wttr.in (City Name or ZIP Code)</option>
+                <option value="custom_url">Manual Custom URL (HTTP / HTTPS JSON or METAR)</option>
+              </select>
+            </Field>
+
+            {form.wx_source === "nws_metar" && (
+              <Field label="ICAO Airport Code" hint="4-letter ICAO station (e.g. KSEA, KORD, KJFK, EGLL)">
+                <input
+                  type="text"
+                  className="inp mono"
+                  placeholder="KSEA"
+                  value={form.wx_station}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_station: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+
+            {form.wx_source === "wttr" && (
+              <Field label="City or ZIP Code" hint="e.g. Seattle, 98101, Denver,CO">
+                <input
+                  type="text"
+                  className="inp"
+                  placeholder="Seattle"
+                  value={form.wx_station}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_station: e.target.value.slice(0, 31) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+
+            {form.wx_source === "open_meteo" && (
+              <>
+                <Field label="Latitude" hint="-90 to +90 (e.g. 47.6062)">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    className="inp mono"
+                    value={form.wx_lat}
+                    onChange={(e) => setForm((p) => ({ ...p, wx_lat: Number(e.target.value) }))}
+                    disabled={!isAdmin || busy}
+                  />
+                </Field>
+                <Field label="Longitude" hint="-180 to +180 (e.g. -122.3321)">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    className="inp mono"
+                    value={form.wx_lon}
+                    onChange={(e) => setForm((p) => ({ ...p, wx_lon: Number(e.target.value) }))}
+                    disabled={!isAdmin || busy}
+                  />
+                </Field>
+              </>
+            )}
+
+            {form.wx_source === "custom_url" && (
+              <Field label="Manual Weather Endpoint URL" hint="Returns JSON with temp_f/temp_c/temp, wind_mph, wind_deg, humidity, sky/cover, precip/wxString" style={{ gridColumn: "1 / -1" }}>
+                <input
+                  type="url"
+                  className="inp mono"
+                  placeholder="https://example.org/api/weather.json"
+                  value={form.wx_custom_url}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_custom_url: e.target.value.slice(0, 191) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+
+            <Field label="Units">
+              <select
+                className="inp"
+                value={form.wx_metric ? "metric" : "imperial"}
+                onChange={(e) => setForm((p) => ({ ...p, wx_metric: e.target.value === "metric" }))}
+                disabled={!isAdmin || busy}
+              >
+                <option value="imperial">Imperial (°F / mph)</option>
+                <option value="metric">Metric (°C / km/h)</option>
+              </select>
+            </Field>
+
+            {(!form.wx_with_time_en || !form.time_announce_en) && (
+              <Field label="Independent Weather Interval (min)" hint="15 to 1440 minutes">
+                <input
+                  type="number"
+                  className="inp mono"
+                  min={15}
+                  max={1440}
+                  value={form.wx_announce_interval_min}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_announce_interval_min: Number(e.target.value) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            )}
+          </div>
+        </Card>
+
+        {/* Card 4: Local Parrot (*55) 55553-Style Audio Feedback */}
+        <Card
+          title="Local Parrot (*55) Voice Feedback"
+          sub="55553-style spoken audio level &amp; peak FM deviation report right after local parrot playback — toggle off for pure loopback"
+          className="span-12"
+          right={(canOperate || isAdmin) ? (
+            <button type="button" className="btn ghost sm" disabled={busy} onClick={() => triggerTest("/api/allstar/dtmf", { digits: "*55" }, "Local Parrot (*55)")}>
+              Arm Parrot (*55)
+            </button>
+          ) : null}
+        >
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, marginBottom: 14, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={!!form.parrot_feedback_en}
+              onChange={(e) => setForm((p) => ({ ...p, parrot_feedback_en: e.target.checked }))}
+              disabled={!isAdmin || busy}
+            />
+            <b>Enable Voice Audio Report after Local Parrot Playback (uncheck for silent loopback only)</b>
+          </label>
+          <div className="asl-form-grid">
+            <Field label="Parrot Feedback Voice Engine" hint="Completely independent from Time, Weather, and IP engines">
+              <select
+                className="inp"
+                value={form.parrot_voice_engine}
+                onChange={(e) => setForm((p) => ({ ...p, parrot_voice_engine: e.target.value }))}
+                disabled={!isAdmin || busy || !form.parrot_feedback_en}
+              >
+                {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
+              </select>
+            </Field>
+            <Field label="What It Evaluates" hint="Played seamlessly after your audio with no unkey/rekey gap">
+              <div className="dim" style={{ fontSize: "0.8rem", lineHeight: 1.45, padding: "8px 10px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
+                Measures active speech RMS, clipping, and calibrated peak FM deviation: reports <b>No Audio</b>, <b>Very Low</b>, <b>Low</b>, <b>Good</b>, <b>High</b>, or <b>Too High / Clipping</b> plus peak deviation in kHz.
+              </div>
+            </Field>
+          </div>
+        </Card>
+
+        {isAdmin && (
+          <Card title="Apply &amp; Save" className="span-12">
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <button type="button" className="btn primary" disabled={busy} onClick={() => saveAll(false)}>
+                {busy ? "Saving..." : "Save Time, Weather & Cadence Settings"}
+              </button>
+              <span className="dim" style={{ fontSize: "0.78rem" }}>
+                Scheduled announcements wait for the RF &amp; AllStar channel to be idle and automatically honor Quiet Hours and TX Inhibit.
+              </span>
+            </div>
+            {msg && <div style={{ marginTop: 10 }}><Pill tone="ok" dot>{msg}</Pill></div>}
+            {err && <div style={{ marginTop: 10 }}><Pill tone="bad" dot>{err}</Pill></div>}
+          </Card>
+        )}
+      </div>
+    </div>
+  );
+}
+
+Object.assign(window, { AllstarNodePage, AllstarRfPage, AllstarLinksPage, AllstarDtmfPage, NetworkPage, AnnouncementsPage });

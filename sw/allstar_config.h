@@ -69,7 +69,10 @@ typedef struct {
     char   rx_gain_mode[24];   // "slow_attack" or "manual"
     int    rx_gain_db;         // 0..71 dB (manual mode)
     double ppm_trim;           // -25..+25 ppm fine trim
-    int    low_if_en;          // 1 = +/-192 kHz (Fs/8) Low-IF on FPGA v1.1+, 0 = Zero-IF
+    int    low_if_en;          // 1 = Low-IF enabled (non-zero RX or TX IF), 0 = Zero-IF
+    double rx_if_khz;          // Tunable RX Low-IF offset (-500..+500 kHz, default +192.0 kHz)
+    double tx_if_khz;          // Tunable TX Low-IF offset (-500..+500 kHz, linked unless if_split_en=1)
+    int    if_split_en;        // 0 = linked RX/TX IF, 1 = independent RX & TX IF offsets
     int    simplex_rx_lo_pd;   // 1 = power down RX_LO during simplex TX (kills AD9363A dual-VCO pulling!)
     int    tx_inhibit;         // Safety RF TX inhibit switch
     int    bench_allow_oob;    // 0 = strict amateur band TX lockout
@@ -101,6 +104,37 @@ typedef struct {
     int    cw_id_interval_sec; // 300..900 s (default 600 = 10 min FCC Part 97.119)
     int    cw_wpm;             // 12..30 WPM (default 20)
     int    cw_hz;              // 500..1200 Hz (default 800)
+    int    announce_ip_on_dhcp;// 1 = auto-announce IPv4 over RF TX on new DHCP lease (default 1)
+    int    dhcp_fallback_en;   // 1 = auto-fallback from unreachable static IP to DHCP on eth0 (default 1)
+    char   voice_engine[16];      // Legacy default ("tmc0281" | "voice" | "cw")
+    char   ip_voice_engine[16];   // Independent engine for IP / DHCP (*82/*A1): "tmc0281" | "voice" | "cw"
+    char   time_voice_engine[16]; // Independent engine for Time (*81/sched):   "tmc0281" | "voice" | "cw"
+    char   wx_voice_engine[16];   // Independent engine for Weather (*83/sched):"tmc0281" | "voice" | "cw"
+    int    parrot_feedback_en;    // 1 = speak 55553-style audio level report after local *55 parrot playback (default 1)
+    char   parrot_voice_engine[16];// Independent engine for Local Parrot (*55) feedback: "voice" | "tmc0281" | "cw"
+    int    voice_speed_pct;       // Speech cadence 65..150% (default 105 = crisp ATIS pace)
+    int    voice_word_gap_ms;     // Inter-word pause 15..250 ms (default 55)
+
+    // Scheduled Time Announcements
+    int    time_announce_en;           // 1 = periodic spoken time announcement
+    char   time_announce_mode[16];     // "hourly" | "half_hourly" | "interval"
+    int    time_announce_minute;       // 0..59 (used by "hourly", default 0 = top of hour)
+    int    time_announce_interval_min; // 5..1440 (used by "interval", default 60)
+    int    time_use_24h;               // 0 = 12h AM/PM, 1 = 24h / military
+    int    time_tz_offset_min;         // Local UTC offset in minutes (-720..840, default 0)
+    int    time_quiet_start_hr;        // Quiet hours start (0..23, equal to end = disabled)
+    int    time_quiet_end_hr;          // Quiet hours end (0..23)
+
+    // Weather Announcements & Source Selector
+    int    wx_announce_en;             // 1 = enable scheduled weather announcements
+    int    wx_with_time_en;            // 1 = speak weather right after scheduled time announcement
+    int    wx_announce_interval_min;   // 15..1440 (independent weather interval when !wx_with_time_en)
+    char   wx_source[24];              // "nws_metar" | "open_meteo" | "wttr" | "custom_url"
+    char   wx_station[32];             // ICAO station (e.g. KSEA) or city/ZIP for wttr
+    double wx_lat;                     // Latitude for open_meteo
+    double wx_lon;                     // Longitude for open_meteo
+    char   wx_custom_url[192];         // Manual HTTP/HTTPS JSON/METAR endpoint
+    int    wx_metric;                  // 0 = degF/mph, 1 = degC/km/h
 
     // AllStarLink Node Identity & Credentials (password encrypted on disk!)
     int    allstar_enabled;
@@ -130,7 +164,7 @@ typedef struct {
     int    dtmf_mute_audio;       // Mute RF DTMF tones before sending to network
     int    dtmf_allow_connect;    // *2 / *3
     int    dtmf_allow_disconnect; // *1 / *73
-    int    dtmf_allow_status;     // *70 / *81
+    int    dtmf_allow_status;     // *70 / *81 / *82 / *A1
     int    dtmf_allow_parrot;     // *55
     int    dtmf_allow_cwid;       // *80
     char   dtmf_pin[16];          // Optional PIN prefix for protected commands (encrypted at rest)
@@ -373,7 +407,10 @@ static void allstar_config_defaults(AllstarConfig* c) {
     snprintf(c->rx_gain_mode, sizeof(c->rx_gain_mode), "slow_attack");
     c->rx_gain_db         = 40;
     c->ppm_trim           = 0.0;
-    c->low_if_en          = 1;         // +/-192 kHz Low-IF default on FPGA v1.1+
+    c->low_if_en          = 1;         // Low-IF default (+192 kHz Fs/8 on FPGA v1.1+, tunable on v1.2+)
+    c->rx_if_khz          = 192.0;
+    c->tx_if_khz          = 192.0;
+    c->if_split_en        = 0;
     c->simplex_rx_lo_pd   = 1;         // Power down RX_LO during simplex TX (eliminates VCO pulling!)
     c->tx_inhibit         = 0;
     c->bench_allow_oob    = 0;
@@ -404,6 +441,35 @@ static void allstar_config_defaults(AllstarConfig* c) {
     c->cw_id_interval_sec = 600;
     c->cw_wpm             = 20;
     c->cw_hz              = 800;
+    c->announce_ip_on_dhcp = 1;
+    c->dhcp_fallback_en   = 1;
+    snprintf(c->voice_engine, sizeof(c->voice_engine), "tmc0281");
+    snprintf(c->ip_voice_engine, sizeof(c->ip_voice_engine), "tmc0281");
+    snprintf(c->time_voice_engine, sizeof(c->time_voice_engine), "tmc0281");
+    snprintf(c->wx_voice_engine, sizeof(c->wx_voice_engine), "tmc0281");
+    c->parrot_feedback_en = 1;
+    snprintf(c->parrot_voice_engine, sizeof(c->parrot_voice_engine), "voice");
+    c->voice_speed_pct    = 105;
+    c->voice_word_gap_ms  = 55;
+
+    c->time_announce_en           = 0;
+    snprintf(c->time_announce_mode, sizeof(c->time_announce_mode), "hourly");
+    c->time_announce_minute       = 0;
+    c->time_announce_interval_min = 60;
+    c->time_use_24h               = 0;
+    c->time_tz_offset_min         = 0;
+    c->time_quiet_start_hr        = 22;
+    c->time_quiet_end_hr          = 7;
+
+    c->wx_announce_en             = 0;
+    c->wx_with_time_en            = 1;
+    c->wx_announce_interval_min   = 60;
+    snprintf(c->wx_source, sizeof(c->wx_source), "nws_metar");
+    snprintf(c->wx_station, sizeof(c->wx_station), "KSEA");
+    c->wx_lat                     = 47.4502;
+    c->wx_lon                     = -122.3088;
+    c->wx_custom_url[0]           = '\0';
+    c->wx_metric                  = 0;
 
     c->allstar_enabled       = 0;
     c->allstar_allow_inbound = 1;
@@ -527,6 +593,9 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"rx_gain_db\": %d,\n"
         "  \"ppm_trim\": %.2f,\n"
         "  \"low_if_en\": %s,\n"
+        "  \"rx_if_khz\": %.1f,\n"
+        "  \"tx_if_khz\": %.1f,\n"
+        "  \"if_split_en\": %s,\n"
         "  \"simplex_rx_lo_pd\": %s,\n"
         "  \"tx_inhibit\": %s,\n"
         "  \"bench_allow_oob\": %s,\n"
@@ -582,10 +651,38 @@ static int allstar_config_save(const AllstarConfig* c) {
         "  \"dtmf_allow_status\": %s,\n"
         "  \"dtmf_allow_parrot\": %s,\n"
         "  \"dtmf_allow_cwid\": %s,\n"
+        "  \"announce_ip_on_dhcp\": %s,\n"
+        "  \"dhcp_fallback_en\": %s,\n"
+        "  \"voice_engine\": \"%s\",\n"
+        "  \"ip_voice_engine\": \"%s\",\n"
+        "  \"time_voice_engine\": \"%s\",\n"
+        "  \"wx_voice_engine\": \"%s\",\n"
+        "  \"parrot_feedback_en\": %s,\n"
+        "  \"parrot_voice_engine\": \"%s\",\n"
+        "  \"voice_speed_pct\": %d,\n"
+        "  \"voice_word_gap_ms\": %d,\n"
+        "  \"time_announce_en\": %s,\n"
+        "  \"time_announce_mode\": \"%s\",\n"
+        "  \"time_announce_minute\": %d,\n"
+        "  \"time_announce_interval_min\": %d,\n"
+        "  \"time_use_24h\": %s,\n"
+        "  \"time_tz_offset_min\": %d,\n"
+        "  \"time_quiet_start_hr\": %d,\n"
+        "  \"time_quiet_end_hr\": %d,\n"
+        "  \"wx_announce_en\": %s,\n"
+        "  \"wx_with_time_en\": %s,\n"
+        "  \"wx_announce_interval_min\": %d,\n"
+        "  \"wx_source\": \"%s\",\n"
+        "  \"wx_station\": \"%s\",\n"
+        "  \"wx_lat\": %.4f,\n"
+        "  \"wx_lon\": %.4f,\n"
+        "  \"wx_custom_url\": \"%s\",\n"
+        "  \"wx_metric\": %s,\n"
         "  \"dtmf_pin_enc\": \"%s\",\n",
         c->rx_freq_mhz, c->tx_freq_mhz, c->bw_narrow ? "true" : "false",
         c->tx_port, c->rx_port, c->tx_atten_db, e1, c->rx_gain_db, c->ppm_trim,
-        c->low_if_en ? "true" : "false", c->simplex_rx_lo_pd ? "true" : "false",
+        c->low_if_en ? "true" : "false", c->rx_if_khz, c->tx_if_khz, c->if_split_en ? "true" : "false",
+        c->simplex_rx_lo_pd ? "true" : "false",
         c->tx_inhibit ? "true" : "false", c->bench_allow_oob ? "true" : "false",
         e2, c->rssi_open_th, c->rssi_close_th, c->noise_open_th, c->noise_close_th,
         c->rx_ctcss_hz, c->tx_ctcss_hz, c->rx_dcs_code, c->tx_dcs_code,
@@ -600,7 +697,27 @@ static int allstar_config_save(const AllstarConfig* c) {
         c->dtmf_en ? "true" : "false", c->dtmf_mute_audio ? "true" : "false",
         c->dtmf_allow_connect ? "true" : "false", c->dtmf_allow_disconnect ? "true" : "false",
         c->dtmf_allow_status ? "true" : "false", c->dtmf_allow_parrot ? "true" : "false",
-        c->dtmf_allow_cwid ? "true" : "false", pin_enc);
+        c->dtmf_allow_cwid ? "true" : "false",
+        c->announce_ip_on_dhcp ? "true" : "false",
+        c->dhcp_fallback_en ? "true" : "false",
+        c->voice_engine[0] ? c->voice_engine : "tmc0281",
+        c->ip_voice_engine[0] ? c->ip_voice_engine : "tmc0281",
+        c->time_voice_engine[0] ? c->time_voice_engine : "tmc0281",
+        c->wx_voice_engine[0] ? c->wx_voice_engine : "tmc0281",
+        c->parrot_feedback_en ? "true" : "false",
+        c->parrot_voice_engine[0] ? c->parrot_voice_engine : "voice",
+        c->voice_speed_pct, c->voice_word_gap_ms,
+        c->time_announce_en ? "true" : "false",
+        c->time_announce_mode[0] ? c->time_announce_mode : "hourly",
+        c->time_announce_minute, c->time_announce_interval_min,
+        c->time_use_24h ? "true" : "false", c->time_tz_offset_min,
+        c->time_quiet_start_hr, c->time_quiet_end_hr,
+        c->wx_announce_en ? "true" : "false",
+        c->wx_with_time_en ? "true" : "false",
+        c->wx_announce_interval_min,
+        c->wx_source[0] ? c->wx_source : "nws_metar",
+        c->wx_station, c->wx_lat, c->wx_lon, c->wx_custom_url,
+        c->wx_metric ? "true" : "false", pin_enc);
 
     // Macros array
     fprintf(f, "  \"macros\": [");
@@ -647,6 +764,15 @@ static int allstar_config_save(const AllstarConfig* c) {
     fflush(f);
     (void)fsync(fileno(f));
     fclose(f);
+    {
+        char fbp[300];
+        snprintf(fbp, sizeof(fbp), "%s/dhcp_fallback.conf", dir);
+        FILE* ff = fopen(fbp, "wb");
+        if (ff) {
+            fprintf(ff, "DHCP_FALLBACK=%d\n", c->dhcp_fallback_en ? 1 : 0);
+            fclose(ff);
+        }
+    }
     return rename(tmp, path);
 }
 
@@ -771,7 +897,19 @@ static void allstar_config_load(AllstarConfig* c) {
     (void)asl_jstr(buf, "rx_gain_mode", c->rx_gain_mode, sizeof(c->rx_gain_mode));
     (void)asl_jint(buf, "rx_gain_db", &c->rx_gain_db);
     (void)asl_jdouble(buf, "ppm_trim", &c->ppm_trim);
-    (void)asl_jbool(buf, "low_if_en", &c->low_if_en);
+    int had_rx_if = (asl_jdouble(buf, "rx_if_khz", &c->rx_if_khz) == 0);
+    int had_tx_if = (asl_jdouble(buf, "tx_if_khz", &c->tx_if_khz) == 0);
+    (void)asl_jbool(buf, "if_split_en", &c->if_split_en);
+    if (asl_jbool(buf, "low_if_en", &c->low_if_en) == 0 && !had_rx_if) {
+        c->rx_if_khz = c->low_if_en ? 192.0 : 0.0;
+        if (!had_tx_if) c->tx_if_khz = c->rx_if_khz;
+    }
+    if (c->rx_if_khz < -500.0) c->rx_if_khz = -500.0;
+    if (c->rx_if_khz >  500.0) c->rx_if_khz =  500.0;
+    if (!c->if_split_en) c->tx_if_khz = c->rx_if_khz;
+    if (c->tx_if_khz < -500.0) c->tx_if_khz = -500.0;
+    if (c->tx_if_khz >  500.0) c->tx_if_khz =  500.0;
+    c->low_if_en = (fabs(c->rx_if_khz) >= 0.5 || fabs(c->tx_if_khz) >= 0.5) ? 1 : 0;
     (void)asl_jbool(buf, "simplex_rx_lo_pd", &c->simplex_rx_lo_pd);
     (void)asl_jbool(buf, "tx_inhibit", &c->tx_inhibit);
     (void)asl_jbool(buf, "bench_allow_oob", &c->bench_allow_oob);
@@ -845,6 +983,82 @@ static void allstar_config_load(AllstarConfig* c) {
     (void)asl_jbool(buf, "dtmf_allow_status", &c->dtmf_allow_status);
     (void)asl_jbool(buf, "dtmf_allow_parrot", &c->dtmf_allow_parrot);
     (void)asl_jbool(buf, "dtmf_allow_cwid", &c->dtmf_allow_cwid);
+    (void)asl_jbool(buf, "announce_ip_on_dhcp", &c->announce_ip_on_dhcp);
+    (void)asl_jbool(buf, "dhcp_fallback_en", &c->dhcp_fallback_en);
+    if (asl_jstr(buf, "voice_engine", c->voice_engine, sizeof(c->voice_engine)) == 0) {
+        if (strcmp(c->voice_engine, "tmc0281") != 0 &&
+            strcmp(c->voice_engine, "voice") != 0 &&
+            strcmp(c->voice_engine, "cw") != 0) {
+            snprintf(c->voice_engine, sizeof(c->voice_engine), "tmc0281");
+        }
+        snprintf(c->ip_voice_engine, sizeof(c->ip_voice_engine), "%s", c->voice_engine);
+        snprintf(c->time_voice_engine, sizeof(c->time_voice_engine), "%s", c->voice_engine);
+        snprintf(c->wx_voice_engine, sizeof(c->wx_voice_engine), "%s", c->voice_engine);
+    }
+    if (asl_jstr(buf, "ip_voice_engine", c->ip_voice_engine, sizeof(c->ip_voice_engine)) == 0) {
+        if (strcmp(c->ip_voice_engine, "tmc0281") != 0 &&
+            strcmp(c->ip_voice_engine, "voice") != 0 &&
+            strcmp(c->ip_voice_engine, "cw") != 0) {
+            snprintf(c->ip_voice_engine, sizeof(c->ip_voice_engine), "tmc0281");
+        }
+    }
+    if (asl_jstr(buf, "time_voice_engine", c->time_voice_engine, sizeof(c->time_voice_engine)) == 0) {
+        if (strcmp(c->time_voice_engine, "tmc0281") != 0 &&
+            strcmp(c->time_voice_engine, "voice") != 0 &&
+            strcmp(c->time_voice_engine, "cw") != 0) {
+            snprintf(c->time_voice_engine, sizeof(c->time_voice_engine), "tmc0281");
+        }
+    }
+    if (asl_jstr(buf, "wx_voice_engine", c->wx_voice_engine, sizeof(c->wx_voice_engine)) == 0) {
+        if (strcmp(c->wx_voice_engine, "tmc0281") != 0 &&
+            strcmp(c->wx_voice_engine, "voice") != 0 &&
+            strcmp(c->wx_voice_engine, "cw") != 0) {
+            snprintf(c->wx_voice_engine, sizeof(c->wx_voice_engine), "tmc0281");
+        }
+    }
+    (void)asl_jbool(buf, "parrot_feedback_en", &c->parrot_feedback_en);
+    if (asl_jstr(buf, "parrot_voice_engine", c->parrot_voice_engine, sizeof(c->parrot_voice_engine)) == 0) {
+        if (strcmp(c->parrot_voice_engine, "tmc0281") != 0 &&
+            strcmp(c->parrot_voice_engine, "voice") != 0 &&
+            strcmp(c->parrot_voice_engine, "cw") != 0) {
+            snprintf(c->parrot_voice_engine, sizeof(c->parrot_voice_engine), "voice");
+        }
+    }
+    (void)asl_jint(buf, "voice_speed_pct", &c->voice_speed_pct);
+    if (c->voice_speed_pct < 65) c->voice_speed_pct = 65;
+    if (c->voice_speed_pct > 150) c->voice_speed_pct = 150;
+    (void)asl_jint(buf, "voice_word_gap_ms", &c->voice_word_gap_ms);
+    if (c->voice_word_gap_ms < 15) c->voice_word_gap_ms = 15;
+    if (c->voice_word_gap_ms > 250) c->voice_word_gap_ms = 250;
+
+    (void)asl_jbool(buf, "time_announce_en", &c->time_announce_en);
+    (void)asl_jstr(buf, "time_announce_mode", c->time_announce_mode, sizeof(c->time_announce_mode));
+    (void)asl_jint(buf, "time_announce_minute", &c->time_announce_minute);
+    if (c->time_announce_minute < 0) c->time_announce_minute = 0;
+    if (c->time_announce_minute > 59) c->time_announce_minute = 59;
+    (void)asl_jint(buf, "time_announce_interval_min", &c->time_announce_interval_min);
+    if (c->time_announce_interval_min < 5) c->time_announce_interval_min = 5;
+    if (c->time_announce_interval_min > 1440) c->time_announce_interval_min = 1440;
+    (void)asl_jbool(buf, "time_use_24h", &c->time_use_24h);
+    (void)asl_jint(buf, "time_tz_offset_min", &c->time_tz_offset_min);
+    if (c->time_tz_offset_min < -720) c->time_tz_offset_min = -720;
+    if (c->time_tz_offset_min > 840) c->time_tz_offset_min = 840;
+    (void)asl_jint(buf, "time_quiet_start_hr", &c->time_quiet_start_hr);
+    if (c->time_quiet_start_hr < 0 || c->time_quiet_start_hr > 23) c->time_quiet_start_hr = 22;
+    (void)asl_jint(buf, "time_quiet_end_hr", &c->time_quiet_end_hr);
+    if (c->time_quiet_end_hr < 0 || c->time_quiet_end_hr > 23) c->time_quiet_end_hr = 7;
+
+    (void)asl_jbool(buf, "wx_announce_en", &c->wx_announce_en);
+    (void)asl_jbool(buf, "wx_with_time_en", &c->wx_with_time_en);
+    (void)asl_jint(buf, "wx_announce_interval_min", &c->wx_announce_interval_min);
+    if (c->wx_announce_interval_min < 15) c->wx_announce_interval_min = 15;
+    if (c->wx_announce_interval_min > 1440) c->wx_announce_interval_min = 1440;
+    (void)asl_jstr(buf, "wx_source", c->wx_source, sizeof(c->wx_source));
+    (void)asl_jstr(buf, "wx_station", c->wx_station, sizeof(c->wx_station));
+    (void)asl_jdouble(buf, "wx_lat", &c->wx_lat);
+    (void)asl_jdouble(buf, "wx_lon", &c->wx_lon);
+    (void)asl_jstr(buf, "wx_custom_url", c->wx_custom_url, sizeof(c->wx_custom_url));
+    (void)asl_jbool(buf, "wx_metric", &c->wx_metric);
     enc[0] = '\0';
     if (asl_jstr(buf, "dtmf_pin_enc", enc, sizeof(enc)) == 0 && enc[0]) {
         allstar_vault_decrypt(enc, c->dtmf_pin, sizeof(c->dtmf_pin));
@@ -858,7 +1072,7 @@ static void allstar_config_load(AllstarConfig* c) {
 
 // Serialize config to JSON with ALL passwords/PINs strictly REDACTED!
 static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_t sz) {
-    char e1[128], e2[128], e3[128], e4[128], e5[128], e6[128], e7[128], e8[128], e9[128], e10[128], e11[64], e12[192];
+    char e1[128], e2[128], e3[128], e4[128], e5[128], e6[128], e7[128], e8[128], e9[128], e10[128], e11[64], e12[192], e13[64], e14[256];
     allstar_json_esc(c->rx_gain_mode, e1, sizeof(e1));
     allstar_json_esc(c->sql_mode, e2, sizeof(e2));
     allstar_json_esc(c->cw_id_text, e3, sizeof(e3));
@@ -871,6 +1085,8 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
     allstar_json_esc(c->echolink_location, e10, sizeof(e10));
     allstar_json_esc(c->echolink_mode, e11, sizeof(e11));
     allstar_json_esc(c->echolink_proxy_host, e12, sizeof(e12));
+    allstar_json_esc(c->wx_station, e13, sizeof(e13));
+    allstar_json_esc(c->wx_custom_url, e14, sizeof(e14));
 
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
@@ -878,7 +1094,7 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"rx_freq_mhz\":%.6f,\"tx_freq_mhz\":%.6f,\"bw_narrow\":%s,"
         "\"tx_port\":%d,\"rx_port\":%d,\"tx_atten_db\":%.2f,"
         "\"rx_gain_mode\":\"%s\",\"rx_gain_db\":%d,\"ppm_trim\":%.2f,"
-        "\"low_if_en\":%s,\"simplex_rx_lo_pd\":%s,"
+        "\"low_if_en\":%s,\"rx_if_khz\":%.1f,\"tx_if_khz\":%.1f,\"if_split_en\":%s,\"simplex_rx_lo_pd\":%s,"
         "\"tx_inhibit\":%s,\"bench_allow_oob\":%s,"
         "\"sql_mode\":\"%s\",\"rssi_open_th\":%d,\"rssi_close_th\":%d,"
         "\"noise_open_th\":%d,\"noise_close_th\":%d,"
@@ -894,11 +1110,20 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         "\"has_echolink_password\":%s,\"echolink_server\":\"%s\",\"echolink_location\":\"%s\",\"echolink_max_stns\":%d,"
         "\"echolink_proxy_host\":\"%s\",\"echolink_proxy_port\":%d,\"has_echolink_proxy_password\":%s,"
         "\"dtmf_en\":%s,\"dtmf_mute_audio\":%s,\"dtmf_allow_connect\":%s,\"dtmf_allow_disconnect\":%s,"
-        "\"dtmf_allow_status\":%s,\"dtmf_allow_parrot\":%s,\"dtmf_allow_cwid\":%s,\"has_dtmf_pin\":%s,"
+        "\"dtmf_allow_status\":%s,\"dtmf_allow_parrot\":%s,\"dtmf_allow_cwid\":%s,\"announce_ip_on_dhcp\":%s,\"dhcp_fallback_en\":%s,"
+        "\"voice_engine\":\"%s\",\"ip_voice_engine\":\"%s\",\"time_voice_engine\":\"%s\",\"wx_voice_engine\":\"%s\","
+        "\"parrot_feedback_en\":%s,\"parrot_voice_engine\":\"%s\","
+        "\"voice_speed_pct\":%d,\"voice_word_gap_ms\":%d,"
+        "\"time_announce_en\":%s,\"time_announce_mode\":\"%s\",\"time_announce_minute\":%d,\"time_announce_interval_min\":%d,"
+        "\"time_use_24h\":%s,\"time_tz_offset_min\":%d,\"time_quiet_start_hr\":%d,\"time_quiet_end_hr\":%d,"
+        "\"wx_announce_en\":%s,\"wx_with_time_en\":%s,\"wx_announce_interval_min\":%d,"
+        "\"wx_source\":\"%s\",\"wx_station\":\"%s\",\"wx_lat\":%.4f,\"wx_lon\":%.4f,\"wx_custom_url\":\"%s\",\"wx_metric\":%s,"
+        "\"has_dtmf_pin\":%s,"
         "\"macros\":[",
         c->rx_freq_mhz, c->tx_freq_mhz, c->bw_narrow ? "true" : "false",
         c->tx_port, c->rx_port, c->tx_atten_db, e1, c->rx_gain_db, c->ppm_trim,
-        c->low_if_en ? "true" : "false", c->simplex_rx_lo_pd ? "true" : "false",
+        c->low_if_en ? "true" : "false", c->rx_if_khz, c->tx_if_khz, c->if_split_en ? "true" : "false",
+        c->simplex_rx_lo_pd ? "true" : "false",
         c->tx_inhibit ? "true" : "false", c->bench_allow_oob ? "true" : "false",
         e2, c->rssi_open_th, c->rssi_close_th, c->noise_open_th, c->noise_close_th,
         c->rx_ctcss_hz, c->tx_ctcss_hz, c->rx_dcs_code, c->tx_dcs_code,
@@ -915,7 +1140,23 @@ static void allstar_config_to_safe_json(const AllstarConfig* c, char* out, size_
         c->dtmf_en ? "true" : "false", c->dtmf_mute_audio ? "true" : "false",
         c->dtmf_allow_connect ? "true" : "false", c->dtmf_allow_disconnect ? "true" : "false",
         c->dtmf_allow_status ? "true" : "false", c->dtmf_allow_parrot ? "true" : "false",
-        c->dtmf_allow_cwid ? "true" : "false", c->dtmf_pin[0] ? "true" : "false");
+        c->dtmf_allow_cwid ? "true" : "false", c->announce_ip_on_dhcp ? "true" : "false",
+        c->dhcp_fallback_en ? "true" : "false",
+        c->voice_engine[0] ? c->voice_engine : "tmc0281",
+        c->ip_voice_engine[0] ? c->ip_voice_engine : "tmc0281",
+        c->time_voice_engine[0] ? c->time_voice_engine : "tmc0281",
+        c->wx_voice_engine[0] ? c->wx_voice_engine : "tmc0281",
+        c->parrot_feedback_en ? "true" : "false",
+        c->parrot_voice_engine[0] ? c->parrot_voice_engine : "voice",
+        c->voice_speed_pct, c->voice_word_gap_ms,
+        c->time_announce_en ? "true" : "false", c->time_announce_mode[0] ? c->time_announce_mode : "hourly",
+        c->time_announce_minute, c->time_announce_interval_min,
+        c->time_use_24h ? "true" : "false", c->time_tz_offset_min,
+        c->time_quiet_start_hr, c->time_quiet_end_hr,
+        c->wx_announce_en ? "true" : "false", c->wx_with_time_en ? "true" : "false",
+        c->wx_announce_interval_min, c->wx_source[0] ? c->wx_source : "nws_metar",
+        e13, c->wx_lat, c->wx_lon, e14, c->wx_metric ? "true" : "false",
+        c->dtmf_pin[0] ? "true" : "false");
 
     for (int i = 0; i < c->macro_cnt && i < ALLSTAR_MAX_MACROS; ++i) {
         char mc[32], ml[96], ma[48], mt[96];

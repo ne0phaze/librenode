@@ -19,6 +19,17 @@ In accordance with GPLv3 Sections 4–6 and third-party license terms, this docu
 - **License**: MIT License (GPLv3-compatible)
 - **Upstream**: https://github.com/facebook/react
 
+### TalkiePCM (TI TMS5220 LPC-10 Speech Synthesizer & US Large Vocabulary)
+- **Location**: `sw/allstar_lpc_synth.h`, `sw/allstar_lpc_vocab.h` (exact C port of `TalkiePCM.h` + selected words from `Vocab_US_Large.h`)
+- **Copyright**: Copyright 2011 Peter Knight (`going-digital/Talkie`), adapted for 8 kSPS PCM output by Phil Schatzmann (`pschatzmann/TalkiePCM`)
+- **License**: GNU General Public License v3.0 (`LICENSE.txt` upstream)
+- **Upstream**: https://github.com/pschatzmann/TalkiePCM
+
+### Pre-Rendered Spoken Voice Prompts (`en_US-lessac-medium`)
+- **Location**: `sw/allstar_voice_prompts.h` (8 kSPS ITU-T G.711 µ-law vocabulary compiled into `librenode_daemon`)
+- **Source**: Synthesized with open-source [Piper TTS](https://github.com/rhasspy/piper) (MIT License) using the `en_US-lessac-medium` voice model trained on the public-domain LJSpeech dataset.
+- **License**: MIT / Public Domain (GPLv3-compatible)
+
 ---
 
 ## 2. Upstream Open-Source Hardware, Firmware & UI Projects
@@ -52,7 +63,7 @@ The following components in `rtl/` and `sw/` were written specifically for Libre
 - **EchoLink RTP (`sw/allstar_net.h`)**: Clean-room RTP v2 audio transport compatible with EchoLink directory nodes.
 - **Audio Codecs (`sw/allstar_codecs.h`)**: Clean-room inline C implementations of SLIN (16-bit BE PCM), ITU-T G.711 µ-law & A-law, ITU-T G.726-32 (RFC 3551 & AAL2), and Dialogic OKI 4-bit ADPCM, plus wrapper around vendored `libgsm`.
 - **Cryptography (`sw/allstar_crypto.h`)**: Clean-room FIPS 180-4 SHA-256 implementation used for device-bound credential vault encryption.
-- **FPGA Full-DSP NBFM Core (`rtl/allstar_*.v`)**: Custom Verilog RTL for `±192 kHz` Low-IF mixing, CIC decimation, CORDIC FM demodulation, Goertzel CTCSS/DTMF detection, Golay(23,12) DCS, Morse CW ID, and high-slew NBFM modulation.
+- **FPGA Full-DSP NBFM Core (`rtl/allstar_*.v`)**: Custom Verilog RTL for programmable `-500..+500 kHz` Tunable Low-IF mixing, CIC decimation, CORDIC FM demodulation, Goertzel CTCSS/DTMF detection, Golay(23,12) DCS, Morse CW ID, and high-slew NBFM modulation.
 
 ---
 

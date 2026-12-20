@@ -17,7 +17,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <math.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -27,6 +29,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -34,10 +37,15 @@
 #include "allstar_auth.h"
 #include "allstar_fpga.h"
 #include "allstar_audio_dsp.h"
+#include "allstar_voice_prompts.h"
+#include "allstar_lpc_synth.h"
+#include "allstar_lpc_vocab.h"
 #include "allstar_net.h"
+#include "allstar_weather.h"
 
 #define ASL_DTMF_LOG_MAX   24
 #define ASL_PARROT_MAX_SMP (8000 * 15) // Up to 15 seconds of 8 kSPS parrot recording
+#define ASL_VOICE_MAX_SMP  (8000 * 24) // Up to 24 seconds of 8 kSPS spoken voice announcements
 
 typedef struct {
     time_t ts;
@@ -72,12 +80,28 @@ typedef struct {
     int             parrot_pos;
     int             parrot_prekey_done;
     uint16_t        parrot_tx_underrun_start;
+    double          parrot_max_dev_khz;
+    int             parrot_fb_pending;
+    int             parrot_fb_grade; // 0=NO_AUDIO, 1=VERY_LOW, 2=LOW, 3=GOOD, 4=HIGH, 5=CLIPPING
+    double          parrot_fb_dev_khz;
+    double          parrot_fb_rms_db;
+    double          parrot_fb_peak_db;
+
+    // Spoken voice announcement playback queue (IP / DHCP telemetry over RF TX)
+    int             voice_playing;
+    int             voice_prekey_done;
+    int16_t*        voice_buf;
+    int             voice_len;
+    int             voice_pos;
+    uint32_t        voice_due_ms;
 
     // PTT / TOT / Hang / CW ID timers
     time_t          tx_start_ts;
     int             tot_tripped;
     uint32_t        last_tx_audio_ms;
     time_t          last_cw_id_ts;
+    int             cw_id_activity_seen;
+    uint32_t        last_keyup_activity_ms;
     int             prev_cor;
     int             prev_sql;
     uint32_t        sql_open_since_ms;
@@ -95,6 +119,23 @@ typedef struct {
     int             test_carrier_active;
     time_t          test_carrier_start_ts;
     time_t          last_rf_heal_check_ts;
+    // DHCP lease auto-announce watcher (/tmp/librenode_dhcp_lease)
+    int             dhcp_ip_pending;
+    char            dhcp_ip_str[32];
+    char            dhcp_ip_iface[24];
+    uint32_t        dhcp_ip_due_ms;
+    time_t          dhcp_lease_last_check_ts;
+    time_t          dhcp_lease_seen_mtime;
+    char            dhcp_lease_seen_seq[48];
+    // Live weather cache & scheduled Time/Weather announcements
+    AslWeatherData  wx_cache;
+    int             wx_fetching;
+    time_t          last_wx_refresh_try;
+    int             last_time_sched_key;
+    time_t          last_time_interval_ts;
+    time_t          last_wx_interval_ts;
+    int             sched_time_pending;
+    int             sched_wx_pending;
     // Live RX->NET audio telemetry accumulator per keyup
     int             net_tx_frames;
     double          net_tx_sum_sq;
@@ -145,6 +186,1302 @@ static volatile sig_atomic_t g_stop = 0;
 static AllstarDaemon g_asl;
 
 static void on_sig(int s) { (void)s; g_stop = 1; }
+
+static int asl_get_local_ipv4(char* ip_out, size_t ip_sz, char* iface_out, size_t iface_sz) {
+    if (ip_out && ip_sz > 0) ip_out[0] = '\0';
+    if (iface_out && iface_sz > 0) iface_out[0] = '\0';
+    struct ifaddrs* ifa = NULL;
+    if (getifaddrs(&ifa) != 0 || !ifa) return 0;
+    int best_score = -1;
+    char best_ip[32] = "";
+    char best_if[24] = "";
+    for (struct ifaddrs* p = ifa; p != NULL; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP)) continue;
+        if (p->ifa_flags & IFF_LOOPBACK) continue;
+        char buf[INET_ADDRSTRLEN] = "";
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)p->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        if (strncmp(buf, "127.", 4) == 0 || strcmp(buf, "0.0.0.0") == 0) continue;
+        const char* nm = p->ifa_name ? p->ifa_name : "";
+        int score = 60;
+        if (strncmp(buf, "169.254.", 8) == 0) {
+            score = 5;
+        } else if (strcmp(nm, "eth0") == 0) {
+            score = 100;
+        } else if (strcmp(nm, "wlan0") == 0) {
+            score = 90;
+        } else if (strncmp(nm, "eth", 3) == 0 || strncmp(nm, "en", 2) == 0 ||
+                   strncmp(nm, "wl", 2) == 0 || strcmp(nm, "usb1") == 0) {
+            score = 80;
+        } else if (strncmp(nm, "tailscale", 9) == 0) {
+            score = 40;
+        } else if (strcmp(nm, "usb0") == 0) {
+            score = 20;
+        } else if (strncmp(nm, "docker", 6) == 0 || strncmp(nm, "br-", 3) == 0 || strncmp(nm, "veth", 4) == 0) {
+            score = 10;
+        }
+        if (p->ifa_flags & IFF_RUNNING) score += 2;
+        if (score > best_score) {
+            best_score = score;
+            snprintf(best_ip, sizeof(best_ip), "%.31s", buf);
+            snprintf(best_if, sizeof(best_if), "%.23s", nm);
+        }
+    }
+    freeifaddrs(ifa);
+    if (best_score < 0 || !best_ip[0]) return 0;
+    if (ip_out && ip_sz > 0) snprintf(ip_out, ip_sz, "%s", best_ip);
+    if (iface_out && iface_sz > 0) snprintf(iface_out, iface_sz, "%s", best_if);
+    return 1;
+}
+
+static void asl_format_ip_cw(const char* ip, char* cw_out, size_t sz) {
+    if (!cw_out || sz == 0) return;
+    if (!ip || !ip[0]) {
+        snprintf(cw_out, sz, "NO IP");
+        return;
+    }
+    char clean[24];
+    size_t j = 0;
+    for (size_t i = 0; ip[i] && j + 1 < sizeof(clean); ++i) {
+        char c = ip[i];
+        if (c >= '0' && c <= '9') clean[j++] = c;
+        else if (c == '.') clean[j++] = ' ';
+    }
+    clean[j] = '\0';
+    snprintf(cw_out, sz, "IP %s", clean[0] ? clean : "NONE");
+}
+
+static void asl_voice_append_silence(AllstarDaemon* d, int ms) {
+    if (!d || !d->voice_buf || ms <= 0) return;
+    int n = (ms * 8000) / 1000;
+    int space = ASL_VOICE_MAX_SMP - d->voice_len;
+    if (n > space) n = space;
+    if (n > 0) {
+        memset(d->voice_buf + d->voice_len, 0, (size_t)n * sizeof(int16_t));
+        d->voice_len += n;
+    }
+}
+
+static int asl_valid_voice_engine(const char* s) {
+    return (s && (strcmp(s, "tmc0281") == 0 || strcmp(s, "voice") == 0 || strcmp(s, "cw") == 0)) ? 1 : 0;
+}
+
+static const char* asl_voice_engine_label(const char* eng) {
+    if (eng && strcmp(eng, "voice") == 0) return "Natural Voice";
+    if (eng && strcmp(eng, "cw") == 0)    return "CW";
+    return "TalkiePCM";
+}
+
+static int asl_voice_gap_ms(const AllstarDaemon* d) {
+    int g = d ? d->cfg.voice_word_gap_ms : 55;
+    if (g < 15) g = 15;
+    if (g > 250) g = 250;
+    return g;
+}
+
+static int asl_voice_speed_pct(const AllstarDaemon* d) {
+    int spd = d ? d->cfg.voice_speed_pct : 105;
+    if (spd < 65 || spd > 150) spd = 105;
+    return spd;
+}
+
+// ---- Standalone Natural Spoken Voice Engine (8 kHz G.711 u-law, Piper en_US-lessac-medium) ----
+static void asl_voice_append_ulaw(AllstarDaemon* d, const uint8_t* data, size_t len) {
+    if (!d || !d->voice_buf || !data || len == 0) return;
+    int space = ASL_VOICE_MAX_SMP - d->voice_len;
+    if (space <= 0) return;
+    int got = asl_voice_decode_clip_ex(data, len, d->voice_buf + d->voice_len, space, asl_voice_speed_pct(d));
+    if (got > 0) d->voice_len += got;
+}
+
+static void asl_vp_append_w(AllstarDaemon* d, const uint8_t* data, size_t len, int extra_pause_ms) {
+    asl_voice_append_ulaw(d, data, len);
+    int gap = asl_voice_gap_ms(d) + extra_pause_ms;
+    if (gap > 0) asl_voice_append_silence(d, gap);
+}
+
+static void asl_vp_append_num(AllstarDaemon* d, int n) {
+    if (n < 0) {
+        asl_vp_append_w(d, ASL_VP_MINUS, sizeof(ASL_VP_MINUS), 0);
+        n = -n;
+    }
+    if (n > 999) n = 999;
+    static const struct { const uint8_t* data; size_t len; } U[20] = {
+        { ASL_VP_0,  sizeof(ASL_VP_0)  }, { ASL_VP_1,  sizeof(ASL_VP_1)  },
+        { ASL_VP_2,  sizeof(ASL_VP_2)  }, { ASL_VP_3,  sizeof(ASL_VP_3)  },
+        { ASL_VP_4,  sizeof(ASL_VP_4)  }, { ASL_VP_5,  sizeof(ASL_VP_5)  },
+        { ASL_VP_6,  sizeof(ASL_VP_6)  }, { ASL_VP_7,  sizeof(ASL_VP_7)  },
+        { ASL_VP_8,  sizeof(ASL_VP_8)  }, { ASL_VP_9,  sizeof(ASL_VP_9)  },
+        { ASL_VP_10, sizeof(ASL_VP_10) }, { ASL_VP_11, sizeof(ASL_VP_11) },
+        { ASL_VP_12, sizeof(ASL_VP_12) }, { ASL_VP_13, sizeof(ASL_VP_13) },
+        { ASL_VP_14, sizeof(ASL_VP_14) }, { ASL_VP_15, sizeof(ASL_VP_15) },
+        { ASL_VP_16, sizeof(ASL_VP_16) }, { ASL_VP_17, sizeof(ASL_VP_17) },
+        { ASL_VP_18, sizeof(ASL_VP_18) }, { ASL_VP_19, sizeof(ASL_VP_19) }
+    };
+    static const struct { const uint8_t* data; size_t len; } T[10] = {
+        { NULL, 0 }, { NULL, 0 },
+        { ASL_VP_20, sizeof(ASL_VP_20) }, { ASL_VP_30, sizeof(ASL_VP_30) },
+        { ASL_VP_40, sizeof(ASL_VP_40) }, { ASL_VP_50, sizeof(ASL_VP_50) },
+        { ASL_VP_60, sizeof(ASL_VP_60) }, { ASL_VP_70, sizeof(ASL_VP_70) },
+        { ASL_VP_80, sizeof(ASL_VP_80) }, { ASL_VP_90, sizeof(ASL_VP_90) }
+    };
+    if (n >= 100) {
+        int h = n / 100;
+        asl_vp_append_w(d, U[h].data, U[h].len, 0);
+        asl_vp_append_w(d, ASL_VP_HUNDRED, sizeof(ASL_VP_HUNDRED), 0);
+        n %= 100;
+        if (n == 0) return;
+    }
+    if (n < 20) {
+        asl_vp_append_w(d, U[n].data, U[n].len, 0);
+    } else {
+        int tens = n / 10;
+        int ones = n % 10;
+        asl_vp_append_w(d, T[tens].data, T[tens].len, 0);
+        if (ones > 0) asl_vp_append_w(d, U[ones].data, U[ones].len, 0);
+    }
+}
+
+static void asl_vp_append_time_locked(AllstarDaemon* d, const struct tm* lt) {
+    asl_vp_append_w(d, ASL_VP_THE, sizeof(ASL_VP_THE), 0);
+    asl_vp_append_w(d, ASL_VP_TIME, sizeof(ASL_VP_TIME), 0);
+    asl_vp_append_w(d, ASL_VP_IS, sizeof(ASL_VP_IS), 35);
+    if (d->cfg.time_use_24h) {
+        if (lt->tm_hour == 0) {
+            asl_vp_append_w(d, ASL_VP_0, sizeof(ASL_VP_0), 0);
+            asl_vp_append_w(d, ASL_VP_0, sizeof(ASL_VP_0), 0);
+        } else if (lt->tm_hour < 10) {
+            asl_vp_append_w(d, ASL_VP_OH, sizeof(ASL_VP_OH), 0);
+            asl_vp_append_num(d, lt->tm_hour);
+        } else {
+            asl_vp_append_num(d, lt->tm_hour);
+        }
+        if (lt->tm_min == 0) {
+            asl_vp_append_w(d, ASL_VP_HUNDRED, sizeof(ASL_VP_HUNDRED), 0);
+            asl_vp_append_w(d, ASL_VP_HOURS, sizeof(ASL_VP_HOURS), 0);
+        } else if (lt->tm_min < 10) {
+            asl_vp_append_w(d, ASL_VP_OH, sizeof(ASL_VP_OH), 0);
+            asl_vp_append_num(d, lt->tm_min);
+            asl_vp_append_w(d, ASL_VP_HOURS, sizeof(ASL_VP_HOURS), 0);
+        } else {
+            asl_vp_append_num(d, lt->tm_min);
+            asl_vp_append_w(d, ASL_VP_HOURS, sizeof(ASL_VP_HOURS), 0);
+        }
+        if (d->cfg.time_tz_offset_min == 0) {
+            asl_vp_append_w(d, ASL_VP_UTC, sizeof(ASL_VP_UTC), 0);
+        }
+    } else {
+        int hr12 = lt->tm_hour % 12;
+        if (hr12 == 0) hr12 = 12;
+        asl_vp_append_num(d, hr12);
+        if (lt->tm_min == 0) {
+            asl_vp_append_w(d, ASL_VP_OCLOCK, sizeof(ASL_VP_OCLOCK), 0);
+        } else if (lt->tm_min < 10) {
+            asl_vp_append_w(d, ASL_VP_OH, sizeof(ASL_VP_OH), 0);
+            asl_vp_append_num(d, lt->tm_min);
+        } else {
+            asl_vp_append_num(d, lt->tm_min);
+        }
+        if (lt->tm_hour < 12) asl_vp_append_w(d, ASL_VP_AM, sizeof(ASL_VP_AM), 0);
+        else                  asl_vp_append_w(d, ASL_VP_PM, sizeof(ASL_VP_PM), 0);
+    }
+}
+
+static void asl_vp_append_weather_locked(AllstarDaemon* d, const AslWeatherData* w) {
+    if (!w || !w->valid) return;
+    asl_vp_append_w(d, ASL_VP_CURRENT, sizeof(ASL_VP_CURRENT), 0);
+    asl_vp_append_w(d, ASL_VP_WEATHER, sizeof(ASL_VP_WEATHER), 80);
+
+    if (strcmp(w->sky, "clear") == 0)          asl_vp_append_w(d, ASL_VP_CLEAR, sizeof(ASL_VP_CLEAR), 0);
+    else if (strcmp(w->sky, "scattered") == 0) asl_vp_append_w(d, ASL_VP_SCATTERED, sizeof(ASL_VP_SCATTERED), 0);
+    else if (strcmp(w->sky, "broken") == 0)    asl_vp_append_w(d, ASL_VP_BROKEN, sizeof(ASL_VP_BROKEN), 0);
+    else if (strcmp(w->sky, "overcast") == 0)  asl_vp_append_w(d, ASL_VP_OVERCAST, sizeof(ASL_VP_OVERCAST), 0);
+
+    if (strcmp(w->precip, "rain") == 0)              asl_vp_append_w(d, ASL_VP_RAIN, sizeof(ASL_VP_RAIN), 0);
+    else if (strcmp(w->precip, "showers") == 0)      asl_vp_append_w(d, ASL_VP_SHOWERS, sizeof(ASL_VP_SHOWERS), 0);
+    else if (strcmp(w->precip, "drizzle") == 0)      asl_vp_append_w(d, ASL_VP_DRIZZLE, sizeof(ASL_VP_DRIZZLE), 0);
+    else if (strcmp(w->precip, "snow") == 0)         asl_vp_append_w(d, ASL_VP_SNOW, sizeof(ASL_VP_SNOW), 0);
+    else if (strcmp(w->precip, "sleet") == 0)        asl_vp_append_w(d, ASL_VP_SLEET, sizeof(ASL_VP_SLEET), 0);
+    else if (strcmp(w->precip, "freezing") == 0)     asl_vp_append_w(d, ASL_VP_FREEZING, sizeof(ASL_VP_FREEZING), 0);
+    else if (strcmp(w->precip, "hail") == 0)         asl_vp_append_w(d, ASL_VP_HAIL, sizeof(ASL_VP_HAIL), 0);
+    else if (strcmp(w->precip, "thunderstorm") == 0) asl_vp_append_w(d, ASL_VP_THUNDERSTORM, sizeof(ASL_VP_THUNDERSTORM), 0);
+    else if (strcmp(w->precip, "storm") == 0)        asl_vp_append_w(d, ASL_VP_STORM, sizeof(ASL_VP_STORM), 0);
+    else if (strcmp(w->precip, "fog") == 0)          asl_vp_append_w(d, ASL_VP_FOG, sizeof(ASL_VP_FOG), 0);
+    else if (strcmp(w->precip, "mist") == 0)         asl_vp_append_w(d, ASL_VP_MIST, sizeof(ASL_VP_MIST), 0);
+    else if (strcmp(w->precip, "haze") == 0)         asl_vp_append_w(d, ASL_VP_HAZE, sizeof(ASL_VP_HAZE), 0);
+    else if (strcmp(w->precip, "smoke") == 0)        asl_vp_append_w(d, ASL_VP_SMOKE, sizeof(ASL_VP_SMOKE), 0);
+
+    if (w->sky[0] || w->precip[0]) asl_voice_append_silence(d, 70);
+
+    int tval = (int)llround(d->cfg.wx_metric ? w->temp_c : w->temp_f);
+    asl_vp_append_w(d, ASL_VP_TEMPERATURE, sizeof(ASL_VP_TEMPERATURE), 0);
+    asl_vp_append_num(d, tval);
+    asl_vp_append_w(d, ASL_VP_DEGREES, sizeof(ASL_VP_DEGREES), 0);
+    if (d->cfg.wx_metric) asl_vp_append_w(d, ASL_VP_CELSIUS, sizeof(ASL_VP_CELSIUS), 60);
+    else                  asl_vp_append_w(d, ASL_VP_FAHRENHEIT, sizeof(ASL_VP_FAHRENHEIT), 60);
+
+    if (w->wind_mph >= 1.5 && w->wind_deg >= 0) {
+        static const struct { const uint8_t* data; size_t len; } DIRS[8] = {
+            { ASL_VP_NORTH,     sizeof(ASL_VP_NORTH)     },
+            { ASL_VP_NORTHEAST, sizeof(ASL_VP_NORTHEAST) },
+            { ASL_VP_EAST,      sizeof(ASL_VP_EAST)      },
+            { ASL_VP_SOUTHEAST, sizeof(ASL_VP_SOUTHEAST) },
+            { ASL_VP_SOUTH,     sizeof(ASL_VP_SOUTH)     },
+            { ASL_VP_SOUTHWEST, sizeof(ASL_VP_SOUTHWEST) },
+            { ASL_VP_WEST,      sizeof(ASL_VP_WEST)      },
+            { ASL_VP_NORTHWEST, sizeof(ASL_VP_NORTHWEST) }
+        };
+        int idx = (((w->wind_deg + 22) % 360) / 45) & 7;
+        int wspd = (int)llround(d->cfg.wx_metric ? (w->wind_mph * 1.60934) : w->wind_mph);
+        if (wspd < 1) wspd = 1;
+        asl_vp_append_w(d, ASL_VP_WIND, sizeof(ASL_VP_WIND), 0);
+        asl_vp_append_w(d, DIRS[idx].data, DIRS[idx].len, 0);
+        asl_vp_append_w(d, ASL_VP_AT, sizeof(ASL_VP_AT), 0);
+        asl_vp_append_num(d, wspd);
+        if (d->cfg.wx_metric) {
+            asl_vp_append_w(d, ASL_VP_KILOMETERS, sizeof(ASL_VP_KILOMETERS), 0);
+        } else {
+            asl_vp_append_w(d, ASL_VP_MILES, sizeof(ASL_VP_MILES), 0);
+        }
+        asl_vp_append_w(d, ASL_VP_PER, sizeof(ASL_VP_PER), 0);
+        asl_vp_append_w(d, ASL_VP_HOUR, sizeof(ASL_VP_HOUR), 0);
+        if (w->wind_gust_mph >= w->wind_mph + 5.0) {
+            int gspd = (int)llround(d->cfg.wx_metric ? (w->wind_gust_mph * 1.60934) : w->wind_gust_mph);
+            asl_vp_append_w(d, ASL_VP_GUSTING_TO, sizeof(ASL_VP_GUSTING_TO), 0);
+            asl_vp_append_num(d, gspd);
+        }
+    }
+}
+
+// ---- Standalone TalkiePCM TMS5220 LPC-10 Voice Engine ----
+static void asl_voice_append_lpc(AllstarDaemon* d, const uint8_t* data, size_t len) {
+    if (!d || !d->voice_buf || !data || len == 0) return;
+    int space = ASL_VOICE_MAX_SMP - d->voice_len;
+    if (space <= 0) return;
+    int got = asl_lpc_decode_clip_ex(data, len, d->voice_buf + d->voice_len, space, asl_voice_speed_pct(d));
+    if (got > 0) d->voice_len += got;
+}
+
+static void asl_voice_append_w(AllstarDaemon* d, const uint8_t* data, size_t len, int extra_pause_ms) {
+    asl_voice_append_lpc(d, data, len);
+    int gap = asl_voice_gap_ms(d) + extra_pause_ms;
+    if (gap > 0) asl_voice_append_silence(d, gap);
+}
+
+static void asl_voice_append_w_num(AllstarDaemon* d, int n) {
+    if (n < 0) {
+        asl_voice_append_w(d, ASL_LPC_W_MINUS, sizeof(ASL_LPC_W_MINUS), 0);
+        n = -n;
+    }
+    if (n > 999) n = 999;
+    static const struct { const uint8_t* data; size_t len; } U[20] = {
+        { ASL_LPC_W_0,  sizeof(ASL_LPC_W_0)  }, { ASL_LPC_W_1,  sizeof(ASL_LPC_W_1)  },
+        { ASL_LPC_W_2,  sizeof(ASL_LPC_W_2)  }, { ASL_LPC_W_3,  sizeof(ASL_LPC_W_3)  },
+        { ASL_LPC_W_4,  sizeof(ASL_LPC_W_4)  }, { ASL_LPC_W_5,  sizeof(ASL_LPC_W_5)  },
+        { ASL_LPC_W_6,  sizeof(ASL_LPC_W_6)  }, { ASL_LPC_W_7,  sizeof(ASL_LPC_W_7)  },
+        { ASL_LPC_W_8,  sizeof(ASL_LPC_W_8)  }, { ASL_LPC_W_9,  sizeof(ASL_LPC_W_9)  },
+        { ASL_LPC_W_10, sizeof(ASL_LPC_W_10) }, { ASL_LPC_W_11, sizeof(ASL_LPC_W_11) },
+        { ASL_LPC_W_12, sizeof(ASL_LPC_W_12) }, { ASL_LPC_W_13, sizeof(ASL_LPC_W_13) },
+        { ASL_LPC_W_14, sizeof(ASL_LPC_W_14) }, { ASL_LPC_W_15, sizeof(ASL_LPC_W_15) },
+        { ASL_LPC_W_16, sizeof(ASL_LPC_W_16) }, { ASL_LPC_W_17, sizeof(ASL_LPC_W_17) },
+        { ASL_LPC_W_18, sizeof(ASL_LPC_W_18) }, { ASL_LPC_W_19, sizeof(ASL_LPC_W_19) }
+    };
+    static const struct { const uint8_t* data; size_t len; } T[10] = {
+        { NULL, 0 }, { NULL, 0 },
+        { ASL_LPC_W_20, sizeof(ASL_LPC_W_20) }, { ASL_LPC_W_30, sizeof(ASL_LPC_W_30) },
+        { ASL_LPC_W_40, sizeof(ASL_LPC_W_40) }, { ASL_LPC_W_50, sizeof(ASL_LPC_W_50) },
+        { ASL_LPC_W_60, sizeof(ASL_LPC_W_60) }, { ASL_LPC_W_70, sizeof(ASL_LPC_W_70) },
+        { ASL_LPC_W_80, sizeof(ASL_LPC_W_80) }, { ASL_LPC_W_90, sizeof(ASL_LPC_W_90) }
+    };
+    if (n >= 100) {
+        int h = n / 100;
+        asl_voice_append_w(d, U[h].data, U[h].len, 0);
+        asl_voice_append_w(d, ASL_LPC_W_HUNDRED, sizeof(ASL_LPC_W_HUNDRED), 0);
+        n %= 100;
+        if (n == 0) return;
+    }
+    if (n < 20) {
+        asl_voice_append_w(d, U[n].data, U[n].len, 0);
+    } else {
+        int tens = n / 10;
+        int ones = n % 10;
+        asl_voice_append_w(d, T[tens].data, T[tens].len, 0);
+        if (ones > 0) asl_voice_append_w(d, U[ones].data, U[ones].len, 0);
+    }
+}
+
+static void asl_local_tm(time_t now, int tz_offset_min, struct tm* out) {
+    time_t adj = now + (time_t)tz_offset_min * 60;
+    gmtime_r(&adj, out);
+}
+
+static int asl_in_quiet_hours(int hr, int start_hr, int end_hr) {
+    if (start_hr == end_hr) return 0;
+    if (start_hr < end_hr) return (hr >= start_hr && hr < end_hr) ? 1 : 0;
+    return (hr >= start_hr || hr < end_hr) ? 1 : 0;
+}
+
+static void asl_voice_append_time_locked(AllstarDaemon* d, const struct tm* lt) {
+    asl_voice_append_w(d, ASL_LPC_W_THE, sizeof(ASL_LPC_W_THE), 0);
+    asl_voice_append_w(d, ASL_LPC_W_TIME, sizeof(ASL_LPC_W_TIME), 0);
+    asl_voice_append_w(d, ASL_LPC_W_IS, sizeof(ASL_LPC_W_IS), 35);
+    if (d->cfg.time_use_24h) {
+        if (lt->tm_hour == 0) {
+            asl_voice_append_w(d, ASL_LPC_W_0, sizeof(ASL_LPC_W_0), 0);
+            asl_voice_append_w(d, ASL_LPC_W_0, sizeof(ASL_LPC_W_0), 0);
+        } else if (lt->tm_hour < 10) {
+            asl_voice_append_w(d, ASL_LPC_W_OH, sizeof(ASL_LPC_W_OH), 0);
+            asl_voice_append_w_num(d, lt->tm_hour);
+        } else {
+            asl_voice_append_w_num(d, lt->tm_hour);
+        }
+        if (lt->tm_min == 0) {
+            asl_voice_append_w(d, ASL_LPC_W_HUNDRED, sizeof(ASL_LPC_W_HUNDRED), 0);
+            asl_voice_append_w(d, ASL_LPC_W_HOURS, sizeof(ASL_LPC_W_HOURS), 0);
+        } else if (lt->tm_min < 10) {
+            asl_voice_append_w(d, ASL_LPC_W_OH, sizeof(ASL_LPC_W_OH), 0);
+            asl_voice_append_w_num(d, lt->tm_min);
+            asl_voice_append_w(d, ASL_LPC_W_HOURS, sizeof(ASL_LPC_W_HOURS), 0);
+        } else {
+            asl_voice_append_w_num(d, lt->tm_min);
+            asl_voice_append_w(d, ASL_LPC_W_HOURS, sizeof(ASL_LPC_W_HOURS), 0);
+        }
+        if (d->cfg.time_tz_offset_min == 0) {
+            asl_voice_append_w(d, ASL_LPC_W_GREENWICH, sizeof(ASL_LPC_W_GREENWICH), 0);
+        }
+    } else {
+        int hr12 = lt->tm_hour % 12;
+        if (hr12 == 0) hr12 = 12;
+        asl_voice_append_w_num(d, hr12);
+        if (lt->tm_min == 0) {
+            asl_voice_append_w(d, ASL_LPC_W_OCLOCK, sizeof(ASL_LPC_W_OCLOCK), 0);
+        } else if (lt->tm_min < 10) {
+            asl_voice_append_w(d, ASL_LPC_W_OH, sizeof(ASL_LPC_W_OH), 0);
+            asl_voice_append_w_num(d, lt->tm_min);
+        } else {
+            asl_voice_append_w_num(d, lt->tm_min);
+        }
+        if (lt->tm_hour < 12) asl_voice_append_w(d, ASL_LPC_W_AM, sizeof(ASL_LPC_W_AM), 0);
+        else                  asl_voice_append_w(d, ASL_LPC_W_PM, sizeof(ASL_LPC_W_PM), 0);
+    }
+}
+
+static void asl_voice_append_weather_locked(AllstarDaemon* d, const AslWeatherData* w) {
+    if (!w || !w->valid) return;
+    asl_voice_append_w(d, ASL_LPC_W_CURRENT, sizeof(ASL_LPC_W_CURRENT), 0);
+    asl_voice_append_w(d, ASL_LPC_W_WEATHER, sizeof(ASL_LPC_W_WEATHER), 80);
+
+    if (strcmp(w->sky, "clear") == 0)          asl_voice_append_w(d, ASL_LPC_W_CLEAR, sizeof(ASL_LPC_W_CLEAR), 0);
+    else if (strcmp(w->sky, "scattered") == 0) asl_voice_append_w(d, ASL_LPC_W_SCATTERED, sizeof(ASL_LPC_W_SCATTERED), 0);
+    else if (strcmp(w->sky, "broken") == 0)    asl_voice_append_w(d, ASL_LPC_W_BROKEN, sizeof(ASL_LPC_W_BROKEN), 0);
+    else if (strcmp(w->sky, "overcast") == 0)  asl_voice_append_w(d, ASL_LPC_W_OVERCAST, sizeof(ASL_LPC_W_OVERCAST), 0);
+
+    if (strcmp(w->precip, "rain") == 0)              asl_voice_append_w(d, ASL_LPC_W_RAIN, sizeof(ASL_LPC_W_RAIN), 0);
+    else if (strcmp(w->precip, "showers") == 0)      asl_voice_append_w(d, ASL_LPC_W_SHOWERS, sizeof(ASL_LPC_W_SHOWERS), 0);
+    else if (strcmp(w->precip, "drizzle") == 0)      asl_voice_append_w(d, ASL_LPC_W_DRIZZLE, sizeof(ASL_LPC_W_DRIZZLE), 0);
+    else if (strcmp(w->precip, "snow") == 0)         asl_voice_append_w(d, ASL_LPC_W_SNOW, sizeof(ASL_LPC_W_SNOW), 0);
+    else if (strcmp(w->precip, "sleet") == 0)        asl_voice_append_w(d, ASL_LPC_W_SLEET, sizeof(ASL_LPC_W_SLEET), 0);
+    else if (strcmp(w->precip, "freezing") == 0)     asl_voice_append_w(d, ASL_LPC_W_FREEZING, sizeof(ASL_LPC_W_FREEZING), 0);
+    else if (strcmp(w->precip, "hail") == 0)         asl_voice_append_w(d, ASL_LPC_W_HAIL, sizeof(ASL_LPC_W_HAIL), 0);
+    else if (strcmp(w->precip, "thunderstorm") == 0) asl_voice_append_w(d, ASL_LPC_W_THUNDERSTORM, sizeof(ASL_LPC_W_THUNDERSTORM), 0);
+    else if (strcmp(w->precip, "storm") == 0)        asl_voice_append_w(d, ASL_LPC_W_STORM, sizeof(ASL_LPC_W_STORM), 0);
+    else if (strcmp(w->precip, "fog") == 0)          asl_voice_append_w(d, ASL_LPC_W_FOG, sizeof(ASL_LPC_W_FOG), 0);
+    else if (strcmp(w->precip, "mist") == 0)         asl_voice_append_w(d, ASL_LPC_W_MIST, sizeof(ASL_LPC_W_MIST), 0);
+    else if (strcmp(w->precip, "haze") == 0)         asl_voice_append_w(d, ASL_LPC_W_HAZE, sizeof(ASL_LPC_W_HAZE), 0);
+    else if (strcmp(w->precip, "smoke") == 0)        asl_voice_append_w(d, ASL_LPC_W_SMOKE, sizeof(ASL_LPC_W_SMOKE), 0);
+
+    if (w->sky[0] || w->precip[0]) asl_voice_append_silence(d, 70);
+
+    int tval = (int)llround(d->cfg.wx_metric ? w->temp_c : w->temp_f);
+    asl_voice_append_w(d, ASL_LPC_W_TEMPERATURE, sizeof(ASL_LPC_W_TEMPERATURE), 0);
+    asl_voice_append_w_num(d, tval);
+    asl_voice_append_w(d, ASL_LPC_W_DEGREES, sizeof(ASL_LPC_W_DEGREES), 0);
+    if (d->cfg.wx_metric) asl_voice_append_w(d, ASL_LPC_W_CELSIUS, sizeof(ASL_LPC_W_CELSIUS), 60);
+    else                  asl_voice_append_w(d, ASL_LPC_W_FAHRENHEIT, sizeof(ASL_LPC_W_FAHRENHEIT), 60);
+
+    if (w->wind_mph >= 1.5 && w->wind_deg >= 0) {
+        static const struct { const uint8_t* data; size_t len; } DIRS[8] = {
+            { ASL_LPC_W_NORTH,     sizeof(ASL_LPC_W_NORTH)     },
+            { ASL_LPC_W_NORTHEAST, sizeof(ASL_LPC_W_NORTHEAST) },
+            { ASL_LPC_W_EAST,      sizeof(ASL_LPC_W_EAST)      },
+            { ASL_LPC_W_SOUTHEAST, sizeof(ASL_LPC_W_SOUTHEAST) },
+            { ASL_LPC_W_SOUTH,     sizeof(ASL_LPC_W_SOUTH)     },
+            { ASL_LPC_W_SOUTHWEST, sizeof(ASL_LPC_W_SOUTHWEST) },
+            { ASL_LPC_W_WEST,      sizeof(ASL_LPC_W_WEST)      },
+            { ASL_LPC_W_NORTHWEST, sizeof(ASL_LPC_W_NORTHWEST) }
+        };
+        int idx = (((w->wind_deg + 22) % 360) / 45) & 7;
+        int wspd = (int)llround(d->cfg.wx_metric ? (w->wind_mph * 1.60934) : w->wind_mph);
+        if (wspd < 1) wspd = 1;
+        asl_voice_append_w(d, ASL_LPC_W_WIND, sizeof(ASL_LPC_W_WIND), 0);
+        asl_voice_append_w(d, DIRS[idx].data, DIRS[idx].len, 0);
+        asl_voice_append_w(d, ASL_LPC_W_AT, sizeof(ASL_LPC_W_AT), 0);
+        asl_voice_append_w_num(d, wspd);
+        if (!d->cfg.wx_metric) {
+            asl_voice_append_w(d, ASL_LPC_W_MILES, sizeof(ASL_LPC_W_MILES), 0);
+            asl_voice_append_w(d, ASL_LPC_W_PER, sizeof(ASL_LPC_W_PER), 0);
+            asl_voice_append_w(d, ASL_LPC_W_HOUR, sizeof(ASL_LPC_W_HOUR), 0);
+        }
+        if (w->wind_gust_mph >= w->wind_mph + 5.0) {
+            int gspd = (int)llround(d->cfg.wx_metric ? (w->wind_gust_mph * 1.60934) : w->wind_gust_mph);
+            asl_voice_append_w(d, ASL_LPC_W_GUSTING_TO, sizeof(ASL_LPC_W_GUSTING_TO), 0);
+            asl_voice_append_w_num(d, gspd);
+        }
+    }
+}
+
+static void* asl_wx_fetch_thread(void* arg) {
+    AllstarDaemon* d = (AllstarDaemon*)arg;
+    pthread_mutex_lock(&d->lock);
+    AllstarConfig cfg_copy = d->cfg;
+    int sim = d->fpga.sim_mode;
+    pthread_mutex_unlock(&d->lock);
+
+    AslWeatherData res;
+    int rc = asl_wx_fetch(&cfg_copy, sim, &res);
+
+    pthread_mutex_lock(&d->lock);
+    if (rc == 0) {
+        d->wx_cache = res;
+    } else {
+        snprintf(d->wx_cache.error, sizeof(d->wx_cache.error), "%.127s", res.error);
+        if (!d->wx_cache.valid || (time(NULL) - d->wx_cache.fetched_ts) > 10800) {
+            d->wx_cache.valid = 0;
+        }
+    }
+    d->wx_fetching = 0;
+    pthread_mutex_unlock(&d->lock);
+    return NULL;
+}
+
+static void asl_wx_start_async_locked(AllstarDaemon* d) {
+    if (d->wx_fetching) return;
+    d->wx_fetching = 1;
+    d->last_wx_refresh_try = time(NULL);
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, asl_wx_fetch_thread, d) != 0) {
+        d->wx_fetching = 0;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static void asl_trigger_time_announce_locked(AllstarDaemon* d, int include_wx, const char* tag,
+                                             char* msg_out, size_t msg_sz) {
+    struct tm lt;
+    asl_local_tm(time(NULL), d->cfg.time_tz_offset_min, &lt);
+    char tstr[32];
+    if (d->cfg.time_use_24h) {
+        snprintf(tstr, sizeof(tstr), "%02d:%02d%s", lt.tm_hour, lt.tm_min,
+                 d->cfg.time_tz_offset_min == 0 ? " UTC" : "");
+    } else {
+        int h12 = lt.tm_hour % 12;
+        if (h12 == 0) h12 = 12;
+        snprintf(tstr, sizeof(tstr), "%d:%02d %s", h12, lt.tm_min, lt.tm_hour < 12 ? "AM" : "PM");
+    }
+    if (d->cfg.tx_inhibit) {
+        if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "%s: %s (TX inhibited)", tag ? tag : "Time", tstr);
+        return;
+    }
+    uint32_t now_ms = asl_now_ms();
+    const char* t_eng = d->cfg.time_voice_engine[0] ? d->cfg.time_voice_engine : "tmc0281";
+    const char* w_eng = d->cfg.wx_voice_engine[0]   ? d->cfg.wx_voice_engine   : "tmc0281";
+    int t_cw = (strcmp(t_eng, "cw") == 0);
+    int w_cw = (strcmp(w_eng, "cw") == 0);
+    int do_wx = (include_wx && d->wx_cache.valid);
+
+    if (!t_cw && d->voice_buf) {
+        d->voice_len = 0;
+        d->voice_pos = 0;
+        asl_voice_append_silence(d, 120);
+        if (strcmp(t_eng, "voice") == 0) asl_vp_append_time_locked(d, &lt);
+        else                             asl_voice_append_time_locked(d, &lt);
+        if (do_wx && !w_cw) {
+            asl_voice_append_silence(d, 220);
+            if (strcmp(w_eng, "voice") == 0) asl_vp_append_weather_locked(d, &d->wx_cache);
+            else                             asl_voice_append_weather_locked(d, &d->wx_cache);
+        } else if (do_wx && w_cw) {
+            // Separate CW weather follows immediately after spoken time finishes
+            d->sched_wx_pending = 1;
+        }
+        asl_voice_append_silence(d, 140);
+        d->voice_playing     = 1;
+        d->voice_prekey_done = 0;
+        d->voice_due_ms      = now_ms + (d->fpga.ptt_state ? 40U : 220U);
+        allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+        d->last_tx_audio_ms  = now_ms;
+        d->tx_hold_until_ms  = now_ms + 300U;
+        if (msg_out && msg_sz > 0) {
+            if (do_wx) snprintf(msg_out, msg_sz, "%s: %s (%s) + WX %.0f%s (%s)",
+                                tag ? tag : "Time", tstr, asl_voice_engine_label(t_eng),
+                                d->cfg.wx_metric ? d->wx_cache.temp_c : d->wx_cache.temp_f,
+                                d->cfg.wx_metric ? "C" : "F", asl_voice_engine_label(w_eng));
+            else       snprintf(msg_out, msg_sz, "%s: %s (%s)",
+                                tag ? tag : "Time", tstr, asl_voice_engine_label(t_eng));
+        }
+        return;
+    }
+    char cw[32];
+    if (do_wx && w_cw) {
+        snprintf(cw, sizeof(cw), "%02d%02d WX %.0f%s", lt.tm_hour, lt.tm_min,
+                 d->cfg.wx_metric ? d->wx_cache.temp_c : d->wx_cache.temp_f,
+                 d->cfg.wx_metric ? "C" : "F");
+    } else {
+        snprintf(cw, sizeof(cw), "%02d%02d", lt.tm_hour, lt.tm_min);
+        if (do_wx && !w_cw) d->sched_wx_pending = 1;
+    }
+    int was_ptt = d->fpga.ptt_state;
+    uint32_t lead_ms = was_ptt ? 40U : 240U;
+    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+    d->cw_fire_pending = 1;
+    d->cw_fire_due_ms  = now_ms + lead_ms;
+    snprintf(d->cw_fire_text, sizeof(d->cw_fire_text), "%.31s", cw);
+    d->last_tx_audio_ms = now_ms;
+    d->tx_hold_until_ms = now_ms + lead_ms + 300U;
+    if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "%s: %s (CW: %s)", tag ? tag : "Time", tstr, cw);
+}
+
+static void asl_trigger_weather_announce_locked(AllstarDaemon* d, const char* tag,
+                                                char* msg_out, size_t msg_sz) {
+    if (!d->wx_cache.valid) {
+        asl_wx_start_async_locked(d);
+        if (msg_out && msg_sz > 0) {
+            snprintf(msg_out, msg_sz, "%s: Weather not cached yet (fetching from %s)",
+                     tag ? tag : "Weather", d->cfg.wx_source[0] ? d->cfg.wx_source : "nws_metar");
+        }
+        return;
+    }
+    if (d->cfg.tx_inhibit) {
+        if (msg_out && msg_sz > 0) {
+            snprintf(msg_out, msg_sz, "%.24s: %.80s (TX inhibited)", tag ? tag : "Weather", d->wx_cache.summary);
+        }
+        return;
+    }
+    uint32_t now_ms = asl_now_ms();
+    const char* w_eng = d->cfg.wx_voice_engine[0] ? d->cfg.wx_voice_engine : "tmc0281";
+    int use_cw = (strcmp(w_eng, "cw") == 0);
+    if (!use_cw && d->voice_buf) {
+        d->voice_len = 0;
+        d->voice_pos = 0;
+        asl_voice_append_silence(d, 120);
+        if (strcmp(w_eng, "voice") == 0) asl_vp_append_weather_locked(d, &d->wx_cache);
+        else                             asl_voice_append_weather_locked(d, &d->wx_cache);
+        asl_voice_append_silence(d, 140);
+        d->voice_playing     = 1;
+        d->voice_prekey_done = 0;
+        d->voice_due_ms      = now_ms + (d->fpga.ptt_state ? 40U : 220U);
+        allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+        d->last_tx_audio_ms  = now_ms;
+        d->tx_hold_until_ms  = now_ms + 300U;
+        if (msg_out && msg_sz > 0) {
+            snprintf(msg_out, msg_sz, "%.24s: %.76s (%s)",
+                     tag ? tag : "Weather", d->wx_cache.summary, asl_voice_engine_label(w_eng));
+        }
+        return;
+    }
+    char cw[32];
+    snprintf(cw, sizeof(cw), "WX %.0f%s %s %.0f",
+             d->cfg.wx_metric ? d->wx_cache.temp_c : d->wx_cache.temp_f,
+             d->cfg.wx_metric ? "C" : "F",
+             asl_wx_compass_short(d->wx_cache.wind_deg),
+             d->cfg.wx_metric ? (d->wx_cache.wind_mph * 1.60934) : d->wx_cache.wind_mph);
+    int was_ptt = d->fpga.ptt_state;
+    uint32_t lead_ms = was_ptt ? 40U : 240U;
+    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+    d->cw_fire_pending = 1;
+    d->cw_fire_due_ms  = now_ms + lead_ms;
+    snprintf(d->cw_fire_text, sizeof(d->cw_fire_text), "%.31s", cw);
+    d->last_tx_audio_ms = now_ms;
+    d->tx_hold_until_ms = now_ms + lead_ms + 300U;
+    if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "%s: %s (CW)", tag ? tag : "Weather", cw);
+}
+
+static void asl_trigger_ip_announce_locked(AllstarDaemon* d, const char* override_ip,
+                                           const char* override_iface, int is_dhcp, const char* tag,
+                                           char* msg_out, size_t msg_sz) {
+    char ip[32] = "", ifn[24] = "";
+    if (override_ip && override_ip[0]) {
+        snprintf(ip, sizeof(ip), "%.31s", override_ip);
+        if (override_iface && override_iface[0]) snprintf(ifn, sizeof(ifn), "%.23s", override_iface);
+    } else {
+        (void)asl_get_local_ipv4(ip, sizeof(ip), ifn, sizeof(ifn));
+    }
+    if (d->cfg.tx_inhibit) {
+        if (msg_out && msg_sz > 0) {
+            snprintf(msg_out, msg_sz, "%s: %s%s%s (TX inhibited)",
+                     tag ? tag : "IP", ip[0] ? ip : "none",
+                     ifn[0] ? " on " : "", ifn[0] ? ifn : "");
+        }
+        return;
+    }
+    uint32_t now_ms = asl_now_ms();
+    const char* i_eng = d->cfg.ip_voice_engine[0] ? d->cfg.ip_voice_engine : "tmc0281";
+    int use_cw = (strcmp(i_eng, "cw") == 0);
+    int use_ulaw = (strcmp(i_eng, "voice") == 0);
+    if (!use_cw && d->voice_buf) {
+        d->voice_len = 0;
+        d->voice_pos = 0;
+        asl_voice_append_silence(d, 120);
+        if (!ip[0]) {
+            if (use_ulaw) {
+                asl_voice_append_ulaw(d, ASL_VP_NO_NETWORK, sizeof(ASL_VP_NO_NETWORK));
+            } else {
+                asl_voice_append_lpc(d, ASL_LPC_NO, sizeof(ASL_LPC_NO));
+                asl_voice_append_silence(d, 70);
+                asl_voice_append_lpc(d, ASL_LPC_LINE, sizeof(ASL_LPC_LINE));
+            }
+        } else {
+            if (is_dhcp) {
+                if (use_ulaw) {
+                    asl_voice_append_ulaw(d, ASL_VP_DHCP, sizeof(ASL_VP_DHCP));
+                } else {
+                    asl_voice_append_lpc(d, ASL_LPC_D, sizeof(ASL_LPC_D));
+                    asl_voice_append_silence(d, 40);
+                    asl_voice_append_lpc(d, ASL_LPC_H, sizeof(ASL_LPC_H));
+                    asl_voice_append_silence(d, 40);
+                    asl_voice_append_lpc(d, ASL_LPC_C, sizeof(ASL_LPC_C));
+                    asl_voice_append_silence(d, 40);
+                    asl_voice_append_lpc(d, ASL_LPC_P, sizeof(ASL_LPC_P));
+                }
+                asl_voice_append_silence(d, 150);
+            }
+            if (use_ulaw) {
+                asl_voice_append_ulaw(d, ASL_VP_IP_ADDRESS, sizeof(ASL_VP_IP_ADDRESS));
+            } else {
+                asl_voice_append_lpc(d, ASL_LPC_I, sizeof(ASL_LPC_I));
+                asl_voice_append_silence(d, 40);
+                asl_voice_append_lpc(d, ASL_LPC_P, sizeof(ASL_LPC_P));
+                asl_voice_append_silence(d, 70);
+                asl_voice_append_lpc(d, ASL_LPC_NUMBER, sizeof(ASL_LPC_NUMBER));
+            }
+            int wg = asl_voice_gap_ms(d);
+            int dg = (wg * 7) / 10;
+            if (dg < 20) dg = 20;
+            asl_voice_append_silence(d, wg + 70);
+            for (const char* p = ip; *p; ++p) {
+                if (use_ulaw) {
+                    AslVoiceClip clip = asl_voice_digit(*p);
+                    if (clip.data && clip.len > 0) {
+                        if (*p == '.') asl_voice_append_silence(d, wg + 15);
+                        asl_voice_append_ulaw(d, clip.data, clip.len);
+                        asl_voice_append_silence(d, (*p == '.') ? (wg + 55) : dg);
+                    }
+                } else {
+                    AslLpcClip clip = asl_lpc_digit(*p);
+                    if (clip.data && clip.len > 0) {
+                        if (*p == '.') asl_voice_append_silence(d, wg + 15);
+                        asl_voice_append_lpc(d, clip.data, clip.len);
+                        asl_voice_append_silence(d, (*p == '.') ? (wg + 55) : dg);
+                    }
+                }
+            }
+        }
+        asl_voice_append_silence(d, 140);
+        d->voice_playing     = 1;
+        d->voice_prekey_done = 0;
+        d->voice_due_ms      = now_ms + (d->fpga.ptt_state ? 40U : 220U);
+        allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+        d->last_tx_audio_ms  = now_ms;
+        d->tx_hold_until_ms  = now_ms + 300U;
+        if (msg_out && msg_sz > 0) {
+            snprintf(msg_out, msg_sz, "%s: %s%s%s (%s)",
+                     tag ? tag : "IP", ip[0] ? ip : "none",
+                     ifn[0] ? " on " : "", ifn[0] ? ifn : "",
+                     asl_voice_engine_label(i_eng));
+        }
+        return;
+    }
+    // Fallback to hardware CW only if voice buffer allocation failed
+    char cw[32];
+    asl_format_ip_cw(ip, cw, sizeof(cw));
+    int was_ptt = d->fpga.ptt_state;
+    uint32_t lead_ms = was_ptt ? 40U : 240U;
+    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+    d->cw_fire_pending = 1;
+    d->cw_fire_due_ms  = now_ms + lead_ms;
+    snprintf(d->cw_fire_text, sizeof(d->cw_fire_text), "%.31s", cw);
+    d->last_tx_audio_ms = now_ms;
+    d->tx_hold_until_ms = now_ms + lead_ms + 300U;
+    if (msg_out && msg_sz > 0) {
+        snprintf(msg_out, msg_sz, "%s: %s%s%s (CW: %s)",
+                 tag ? tag : "IP", ip[0] ? ip : "none",
+                 ifn[0] ? " on " : "", ifn[0] ? ifn : "", cw);
+    }
+}
+
+static void dtmf_log_push(AllstarDaemon* d, const char* source, const char* digits, const char* result);
+
+// Local Parrot (*55) 55553-style audio level & FM deviation analyzer + standalone feedback engine
+static const char* asl_parrot_grade_name(int grade) {
+    switch (grade) {
+        case 0: return "NO AUDIO";
+        case 1: return "VERY LOW";
+        case 2: return "LOW";
+        case 3: return "GOOD";
+        case 4: return "HIGH";
+        case 5: return "CLIPPING";
+        default: return "GOOD";
+    }
+}
+
+static void asl_parrot_analyze_and_prep_locked(AllstarDaemon* d, int start, int count) {
+    if (!d || !d->parrot_buf || count <= 0) return;
+    double tot_sq = 0.0;
+    double act_sq = 0.0;
+    int act_smp = 0;
+    int clip_cnt = 0;
+    int pk = 0;
+
+    // Evaluate 20 ms (160-sample) frames so pauses between words don't bias active speech RMS low
+    for (int off = 0; off < count; off += 160) {
+        int n = (count - off < 160) ? (count - off) : 160;
+        double fsq = 0.0;
+        int fclip = 0;
+        for (int i = 0; i < n; ++i) {
+            int v = d->parrot_buf[start + off + i];
+            int av = v < 0 ? -v : v;
+            if (av > pk) pk = av;
+            if (av >= 31500) fclip++;
+            fsq += (double)v * (double)v;
+        }
+        tot_sq += fsq;
+        double frms = sqrt(fsq / (double)n);
+        // Active speech gate: > -42 dBFS (~260)
+        if (frms >= 260.0) {
+            act_sq += fsq;
+            act_smp += n;
+            clip_cnt += fclip;
+        }
+    }
+    double rms = (act_smp >= 320) ? sqrt(act_sq / (double)act_smp) : sqrt(tot_sq / (double)count);
+    double rms_db = 20.0 * log10(fmax(1.0, rms) / 32768.0);
+    double peak_db = 20.0 * log10(fmax(1.0, (double)pk) / 32768.0);
+    double clip_ratio = (act_smp > 0) ? ((double)clip_cnt / (double)act_smp) : 0.0;
+    double dev_khz = d->parrot_max_dev_khz;
+    double dev_clip_lim = d->cfg.bw_narrow ? 2.65 : 4.85;
+    double dev_high_lim = d->cfg.bw_narrow ? 2.30 : 4.30;
+
+    int grade = 3; // GOOD
+    if (act_smp < 320 || rms_db < -38.0 || peak_db < -28.0) {
+        grade = 0; // NO_AUDIO
+    } else if (clip_ratio > 0.004 || dev_khz > dev_clip_lim) {
+        grade = 5; // CLIPPING
+    } else if (rms_db > -10.5 || peak_db >= -1.2 || dev_khz > dev_high_lim) {
+        grade = 4; // HIGH
+    } else if (rms_db < -26.0 && peak_db < -14.0) {
+        grade = 1; // VERY_LOW
+    } else if (rms_db < -20.0 && peak_db < -8.0) {
+        grade = 2; // LOW
+    } else {
+        grade = 3; // GOOD
+    }
+
+    d->parrot_fb_grade   = grade;
+    d->parrot_fb_dev_khz = dev_khz;
+    d->parrot_fb_rms_db  = rms_db;
+    d->parrot_fb_peak_db = peak_db;
+    d->parrot_fb_pending = d->cfg.parrot_feedback_en ? 1 : 0;
+
+    char rep[128];
+    if (dev_khz >= 0.25) {
+        snprintf(rep, sizeof(rep), "Parrot (*55): Audio %s · Peak %.1f kHz · RMS %.1f dBFS%s",
+                 asl_parrot_grade_name(grade), dev_khz, rms_db,
+                 d->cfg.parrot_feedback_en ? "" : " (voice report muted)");
+    } else {
+        snprintf(rep, sizeof(rep), "Parrot (*55): Audio %s · RMS %.1f dBFS · Peak %.1f dBFS%s",
+                 asl_parrot_grade_name(grade), rms_db, peak_db,
+                 d->cfg.parrot_feedback_en ? "" : " (voice report muted)");
+    }
+    fprintf(stderr, "allstar: parrot RX %.2fs (%d smp) grade=%s rms=%.1f dBFS peak=%.1f dBFS dev=%.2f kHz clip=%.2f%%\n",
+            count / 8000.0, count, asl_parrot_grade_name(grade), rms_db, peak_db, dev_khz, clip_ratio * 100.0);
+    dtmf_log_push(d, "parrot", "*55", rep);
+    snprintf(d->status_msg, sizeof(d->status_msg), "%.127s", rep);
+}
+
+static void asl_trigger_parrot_feedback_locked(AllstarDaemon* d) {
+    if (!d || !d->cfg.parrot_feedback_en || d->cfg.tx_inhibit) return;
+    uint32_t now_ms = asl_now_ms();
+    const char* p_eng = d->cfg.parrot_voice_engine[0] ? d->cfg.parrot_voice_engine : "voice";
+    int grade = d->parrot_fb_grade;
+    double dev = d->parrot_fb_dev_khz;
+    int dev10 = (int)llround(dev * 10.0);
+    if (dev10 < 0) dev10 = 0;
+    if (dev10 > 99) dev10 = 99;
+    int dw = dev10 / 10;
+    int df = dev10 % 10;
+
+    if (strcmp(p_eng, "cw") == 0) {
+        char cw[32];
+        const char* tag = (grade == 0) ? "NO AUD" :
+                          (grade == 1) ? "VLOW" :
+                          (grade == 2) ? "LOW" :
+                          (grade == 3) ? "OK" :
+                          (grade == 4) ? "HIGH" : "CLIP";
+        if (grade > 0 && dev10 >= 3) snprintf(cw, sizeof(cw), "%s %d.%dK", tag, dw, df);
+        else                         snprintf(cw, sizeof(cw), "%s", tag);
+        int was_ptt = d->fpga.ptt_state;
+        uint32_t lead_ms = was_ptt ? 120U : 240U;
+        allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+        d->cw_fire_pending = 1;
+        d->cw_fire_due_ms  = now_ms + lead_ms;
+        snprintf(d->cw_fire_text, sizeof(d->cw_fire_text), "%.31s", cw);
+        d->last_tx_audio_ms = now_ms;
+        d->tx_hold_until_ms = now_ms + lead_ms + 300U;
+        return;
+    }
+
+    if (!d->voice_buf) return;
+    d->voice_len = 0;
+    d->voice_pos = 0;
+    asl_voice_append_silence(d, 260); // Crisp pause after user's playback while keeping PTT held
+
+    if (strcmp(p_eng, "voice") == 0) {
+        switch (grade) {
+            case 0: asl_vp_append_w(d, ASL_VP_PARROT_NO_AUDIO, sizeof(ASL_VP_PARROT_NO_AUDIO), 40); break;
+            case 1: asl_vp_append_w(d, ASL_VP_PARROT_VERY_LOW, sizeof(ASL_VP_PARROT_VERY_LOW), 40); break;
+            case 2: asl_vp_append_w(d, ASL_VP_PARROT_LOW,      sizeof(ASL_VP_PARROT_LOW),      40); break;
+            case 3: asl_vp_append_w(d, ASL_VP_PARROT_GOOD,     sizeof(ASL_VP_PARROT_GOOD),     40); break;
+            case 4: asl_vp_append_w(d, ASL_VP_PARROT_HIGH,     sizeof(ASL_VP_PARROT_HIGH),     40); break;
+            default:asl_vp_append_w(d, ASL_VP_PARROT_CLIPPING, sizeof(ASL_VP_PARROT_CLIPPING), 40); break;
+        }
+        if (grade > 0 && dev10 >= 3) {
+            asl_voice_append_silence(d, 130);
+            asl_vp_append_w(d, ASL_VP_PEAK_DEV, sizeof(ASL_VP_PEAK_DEV), 0);
+            asl_vp_append_num(d, dw);
+            asl_vp_append_w(d, ASL_VP_POINT, sizeof(ASL_VP_POINT), 0);
+            asl_vp_append_num(d, df);
+            asl_vp_append_w(d, ASL_VP_KHZ, sizeof(ASL_VP_KHZ), 0);
+        }
+    } else {
+        // Standalone TalkiePCM TMS5220 parrot report
+        switch (grade) {
+            case 0:
+                asl_voice_append_w(d, ASL_LPC_W_TEST, sizeof(ASL_LPC_W_TEST), 0);
+                asl_voice_append_w(d, ASL_LPC_W_FAIL, sizeof(ASL_LPC_W_FAIL), 40);
+                break;
+            case 1:
+            case 2:
+                asl_voice_append_w(d, ASL_LPC_W_CHECK, sizeof(ASL_LPC_W_CHECK), 0);
+                asl_voice_append_w(d, ASL_LPC_W_LOW,   sizeof(ASL_LPC_W_LOW),   40);
+                break;
+            case 3:
+                asl_voice_append_w(d, ASL_LPC_W_CHECK, sizeof(ASL_LPC_W_CHECK), 0);
+                asl_voice_append_w(d, ASL_LPC_W_PASS,  sizeof(ASL_LPC_W_PASS),  40);
+                break;
+            case 4:
+                asl_voice_append_w(d, ASL_LPC_W_CHECK, sizeof(ASL_LPC_W_CHECK), 0);
+                asl_voice_append_w(d, ASL_LPC_W_HIGH,  sizeof(ASL_LPC_W_HIGH),  40);
+                break;
+            default:
+                asl_voice_append_w(d, ASL_LPC_W_CAUTION, sizeof(ASL_LPC_W_CAUTION), 0);
+                asl_voice_append_w(d, ASL_LPC_W_OVER,    sizeof(ASL_LPC_W_OVER),    0);
+                asl_voice_append_w(d, ASL_LPC_W_RANGE,   sizeof(ASL_LPC_W_RANGE),   40);
+                break;
+        }
+        if (grade > 0 && dev10 >= 3) {
+            asl_voice_append_silence(d, 130);
+            asl_voice_append_w_num(d, dw);
+            asl_voice_append_w(d, ASL_LPC_W_POINT, sizeof(ASL_LPC_W_POINT), 0);
+            asl_voice_append_w_num(d, df);
+            asl_voice_append_w(d, ASL_LPC_W_KILO,  sizeof(ASL_LPC_W_KILO),  0);
+            asl_voice_append_w(d, ASL_LPC_W_HERTZ, sizeof(ASL_LPC_W_HERTZ), 0);
+        }
+    }
+    asl_voice_append_silence(d, 140);
+    d->voice_playing     = 1;
+    d->voice_prekey_done = d->fpga.ptt_state ? 1 : 0; // Seamless single-TX continuation!
+    d->voice_due_ms      = now_ms + (d->fpga.ptt_state ? 0U : 220U);
+    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+    d->last_tx_audio_ms  = now_ms;
+    d->tx_hold_until_ms  = now_ms + 300U;
+}
+
+static void asl_poll_dhcp_lease_locked(AllstarDaemon* d, time_t now, uint32_t now_ms) {
+    if ((now - d->dhcp_lease_last_check_ts) < 2) return;
+    d->dhcp_lease_last_check_ts = now;
+    const char* path = getenv("LIBRENODE_DHCP_LEASE_FILE");
+    if (!path || !path[0]) path = "/tmp/librenode_dhcp_lease";
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return;
+    if (d->dhcp_lease_seen_mtime != 0 && st.st_mtime == d->dhcp_lease_seen_mtime) return;
+    FILE* f = fopen(path, "rb");
+    if (!f) return;
+    char line[128] = "";
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return; }
+    fclose(f);
+    char ip[32] = "", ifn[24] = "", seq[48] = "";
+    int nf = sscanf(line, "%31s %23s %47s", ip, ifn, seq);
+    if (nf < 1) return;
+    struct in_addr ina;
+    if (inet_pton(AF_INET, ip, &ina) != 1) return;
+    d->dhcp_lease_seen_mtime = st.st_mtime;
+    char key[48];
+    snprintf(key, sizeof(key), "%.23s:%.22s", ip, seq[0] ? seq : "0");
+    if (strcmp(key, d->dhcp_lease_seen_seq) == 0) return;
+    snprintf(d->dhcp_lease_seen_seq, sizeof(d->dhcp_lease_seen_seq), "%.47s", key);
+    if (!d->cfg.announce_ip_on_dhcp) return;
+    d->dhcp_ip_pending = 1;
+    snprintf(d->dhcp_ip_str, sizeof(d->dhcp_ip_str), "%.31s", ip);
+    snprintf(d->dhcp_ip_iface, sizeof(d->dhcp_ip_iface), "%.23s", ifn[0] ? ifn : "eth0");
+    d->dhcp_ip_due_ms = now_ms + 3000U;
+}
+
+static int asl_valid_ipv4(const char* s) {
+    if (!s || !s[0]) return 0;
+    struct in_addr ina;
+    return inet_pton(AF_INET, s, &ina) == 1;
+}
+
+static int asl_valid_netmask(const char* s) {
+    if (!s || !s[0]) return 0;
+    struct in_addr ina;
+    if (inet_pton(AF_INET, s, &ina) != 1) return 0;
+    uint32_t m = ntohl(ina.s_addr);
+    if (m == 0 || m == 0xFFFFFFFFU) return 0;
+    uint32_t inv = ~m;
+    return ((inv & (inv + 1U)) == 0);
+}
+
+static int asl_netmask_to_prefix(const char* s) {
+    struct in_addr ina;
+    if (!s || inet_pton(AF_INET, s, &ina) != 1) return 24;
+    uint32_t m = ntohl(ina.s_addr);
+    int pfx = 0;
+    while (m & 0x80000000U) { pfx++; m <<= 1; }
+    return (pfx > 0 && pfx < 32) ? pfx : 24;
+}
+
+static int asl_valid_hostname(const char* s) {
+    if (!s || !s[0]) return 0;
+    size_t n = strlen(s);
+    if (n > 32) return 0;
+    if (s[0] == '-' || s[n - 1] == '-') return 0;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static int asl_run_exec_capture(const char* prog, char* const argv[], char* out, size_t out_sz) {
+    if (out && out_sz > 0) out[0] = '\0';
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(pfd[1]);
+        for (int fd = 3; fd < 256; ++fd) close(fd);
+        execvp(prog, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t pos = 0;
+    if (out && out_sz > 1) {
+        ssize_t r;
+        while ((r = read(pfd[0], out + pos, out_sz - 1 - pos)) > 0) {
+            pos += (size_t)r;
+            if (pos + 1 >= out_sz) break;
+        }
+        out[pos] = '\0';
+        while (pos > 0 && (out[pos - 1] == '\n' || out[pos - 1] == '\r' || out[pos - 1] == ' ')) {
+            out[--pos] = '\0';
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    (void)waitpid(pid, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static int asl_fw_getenv(const char* key, char* out, size_t out_sz) {
+    if (out && out_sz > 0) out[0] = '\0';
+    if (access("/usr/sbin/fw_printenv", X_OK) != 0) return -1;
+    char kbuf[64];
+    snprintf(kbuf, sizeof(kbuf), "%.63s", key);
+    char* argv[] = { (char*)"/usr/sbin/fw_printenv", (char*)"-n", kbuf, NULL };
+    return asl_run_exec_capture("/usr/sbin/fw_printenv", argv, out, out_sz);
+}
+
+static int asl_fw_setenv(const char* key, const char* val) {
+    if (access("/usr/sbin/fw_setenv", X_OK) != 0) return -1;
+    char kbuf[64], vbuf[128];
+    snprintf(kbuf, sizeof(kbuf), "%.63s", key);
+    if (val && val[0]) {
+        snprintf(vbuf, sizeof(vbuf), "%.127s", val);
+        char* argv[] = { (char*)"/usr/sbin/fw_setenv", kbuf, vbuf, NULL };
+        return asl_run_exec_capture("/usr/sbin/fw_setenv", argv, NULL, 0);
+    } else {
+        char* argv[] = { (char*)"/usr/sbin/fw_setenv", kbuf, NULL };
+        return asl_run_exec_capture("/usr/sbin/fw_setenv", argv, NULL, 0);
+    }
+}
+
+static void asl_get_iface_ipv4_mask(const char* ifname, char* ip_out, size_t ip_sz, char* mask_out, size_t mask_sz) {
+    if (ip_out && ip_sz > 0) ip_out[0] = '\0';
+    if (mask_out && mask_sz > 0) mask_out[0] = '\0';
+    struct ifaddrs* ifa = NULL;
+    if (getifaddrs(&ifa) != 0 || !ifa) return;
+    for (struct ifaddrs* p = ifa; p != NULL; p = p->ifa_next) {
+        if (!p->ifa_name || strcmp(p->ifa_name, ifname) != 0) continue;
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)p->ifa_addr;
+        if (ip_out && ip_sz > 0) inet_ntop(AF_INET, &sin->sin_addr, ip_out, (socklen_t)ip_sz);
+        if (mask_out && mask_sz > 0 && p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET) {
+            const struct sockaddr_in* sm = (const struct sockaddr_in*)p->ifa_netmask;
+            inet_ntop(AF_INET, &sm->sin_addr, mask_out, (socklen_t)mask_sz);
+        }
+        break;
+    }
+    freeifaddrs(ifa);
+}
+
+static void asl_get_iface_gw(const char* pref_if, char* gw_out, size_t gw_sz) {
+    if (gw_out && gw_sz > 0) gw_out[0] = '\0';
+    FILE* f = fopen("/proc/net/route", "r");
+    if (!f) return;
+    char line[256];
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return; } // header
+    char fallback_gw[32] = "";
+    while (fgets(line, sizeof(line), f)) {
+        char iface[32];
+        unsigned long dest = 0, gw = 0, flags = 0;
+        if (sscanf(line, "%31s %lx %lx %lx", iface, &dest, &gw, &flags) == 4) {
+            if (dest == 0 && (flags & 0x2) && gw != 0) {
+                struct in_addr ina;
+                ina.s_addr = (uint32_t)gw;
+                char tmp[32] = "";
+                if (inet_ntop(AF_INET, &ina, tmp, sizeof(tmp))) {
+                    if (pref_if && strcmp(iface, pref_if) == 0) {
+                        snprintf(gw_out, gw_sz, "%s", tmp);
+                        fclose(f);
+                        return;
+                    }
+                    if (!fallback_gw[0]) snprintf(fallback_gw, sizeof(fallback_gw), "%s", tmp);
+                }
+            }
+        }
+    }
+    fclose(f);
+    if (fallback_gw[0] && gw_out && gw_sz > 0) snprintf(gw_out, gw_sz, "%s", fallback_gw);
+}
+
+static void asl_read_sysfs_str(const char* path, char* out, size_t sz) {
+    if (out && sz > 0) out[0] = '\0';
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    if (fgets(out, (int)sz, f)) {
+        size_t n = strlen(out);
+        while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = '\0';
+    }
+    fclose(f);
+}
+
+typedef struct {
+    char eth_mode[16];      // "dhcp" or "static"
+    char static_ip[32];
+    char static_netmask[32];
+    char static_gateway[32];
+    char hostname[40];
+} AslNetCfg;
+
+static void asl_net_cfg_load(AslNetCfg* nc, int sim_mode) {
+    memset(nc, 0, sizeof(*nc));
+    snprintf(nc->eth_mode, sizeof(nc->eth_mode), "dhcp");
+    snprintf(nc->static_netmask, sizeof(nc->static_netmask), "255.255.255.0");
+    snprintf(nc->hostname, sizeof(nc->hostname), "librenode");
+
+    if (sim_mode || access("/usr/sbin/fw_printenv", X_OK) != 0) {
+        char p[256];
+        snprintf(p, sizeof(p), "%s/network_cfg.json", allstar_cfg_dir());
+        FILE* f = fopen(p, "rb");
+        if (f) {
+            char buf[1024];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            (void)asl_jstr(buf, "eth_mode", nc->eth_mode, sizeof(nc->eth_mode));
+            (void)asl_jstr(buf, "static_ip", nc->static_ip, sizeof(nc->static_ip));
+            (void)asl_jstr(buf, "static_netmask", nc->static_netmask, sizeof(nc->static_netmask));
+            (void)asl_jstr(buf, "static_gateway", nc->static_gateway, sizeof(nc->static_gateway));
+            (void)asl_jstr(buf, "hostname", nc->hostname, sizeof(nc->hostname));
+        }
+        return;
+    }
+    char ip[32] = "", nm[32] = "", gw[32] = "", hn[40] = "";
+    if (asl_fw_getenv("ipaddr_eth", ip, sizeof(ip)) == 0 && ip[0] &&
+        strcmp(ip, "dhcp") != 0 && strcmp(ip, "AP") != 0 && asl_valid_ipv4(ip)) {
+        snprintf(nc->eth_mode, sizeof(nc->eth_mode), "static");
+        snprintf(nc->static_ip, sizeof(nc->static_ip), "%.31s", ip);
+    }
+    if (asl_fw_getenv("netmask_eth", nm, sizeof(nm)) == 0 && asl_valid_netmask(nm)) {
+        snprintf(nc->static_netmask, sizeof(nc->static_netmask), "%.31s", nm);
+    }
+    if (asl_fw_getenv("gateway_eth", gw, sizeof(gw)) == 0 && asl_valid_ipv4(gw)) {
+        snprintf(nc->static_gateway, sizeof(nc->static_gateway), "%.31s", gw);
+    }
+    if (asl_fw_getenv("hostname", hn, sizeof(hn)) == 0 && asl_valid_hostname(hn)) {
+        snprintf(nc->hostname, sizeof(nc->hostname), "%.39s", hn);
+    } else {
+        asl_read_sysfs_str("/etc/hostname", hn, sizeof(hn));
+        if (asl_valid_hostname(hn)) snprintf(nc->hostname, sizeof(nc->hostname), "%.39s", hn);
+    }
+}
+
+static int asl_net_cfg_save(const AslNetCfg* nc, int sim_mode) {
+    // Always persist a readable copy under cfg_dir
+    char p[256];
+    snprintf(p, sizeof(p), "%s/network_cfg.json", allstar_cfg_dir());
+    FILE* f = fopen(p, "wb");
+    if (f) {
+        fprintf(f, "{\"eth_mode\":\"%s\",\"static_ip\":\"%s\",\"static_netmask\":\"%s\",\"static_gateway\":\"%s\",\"hostname\":\"%s\"}\n",
+                nc->eth_mode, nc->static_ip, nc->static_netmask, nc->static_gateway, nc->hostname);
+        fclose(f);
+    }
+    if (sim_mode || access("/usr/sbin/fw_setenv", X_OK) != 0) return 0;
+    if (strcmp(nc->eth_mode, "static") == 0) {
+        if (asl_fw_setenv("ipaddr_eth", nc->static_ip) != 0) return -1;
+        (void)asl_fw_setenv("netmask_eth", nc->static_netmask[0] ? nc->static_netmask : "255.255.255.0");
+        (void)asl_fw_setenv("gateway_eth", nc->static_gateway);
+    } else {
+        // Clear ipaddr_eth so S40network & ifplugd use DHCP on boot/replug
+        (void)asl_fw_setenv("ipaddr_eth", "");
+        (void)asl_fw_setenv("gateway_eth", "");
+    }
+    if (nc->hostname[0] && asl_valid_hostname(nc->hostname)) {
+        (void)asl_fw_setenv("hostname", nc->hostname);
+    }
+    return 0;
+}
+
+static void asl_net_apply_eth0_bg(const AslNetCfg* nc, int dhcp_fallback_en) {
+    // Detached child applies eth0 change ~1s after HTTP 200 response so client receives reply cleanly
+    pid_t pid = fork();
+    if (pid != 0) return;
+    if (fork() != 0) _exit(0);
+    setsid();
+    for (int fd = 3; fd < 256; ++fd) close(fd);
+    sleep(1);
+    if (nc->hostname[0] && asl_valid_hostname(nc->hostname)) {
+        FILE* hf = fopen("/etc/hostname", "wb");
+        if (hf) { fprintf(hf, "%s\n", nc->hostname); fclose(hf); }
+        char hbuf[40];
+        snprintf(hbuf, sizeof(hbuf), "%.39s", nc->hostname);
+        char* hargv[] = { (char*)"/bin/hostname", hbuf, NULL };
+        (void)asl_run_exec_capture("/bin/hostname", hargv, NULL, 0);
+    }
+    // Rewrite only the eth0 stanza in /etc/network/interfaces cleanly (preserve lo, usb0, usb1, wlan0)
+    char mac[32] = "";
+    asl_read_sysfs_str("/sys/class/net/eth0/address", mac, sizeof(mac));
+    FILE* inf = fopen("/etc/network/interfaces", "r");
+    char outbuf[4096];
+    size_t opos = 0;
+    int in_eth0 = 0, wrote_eth0 = 0;
+    if (inf) {
+        char line[256];
+        while (fgets(line, sizeof(line), inf)) {
+            if (strncmp(line, "auto eth0", 9) == 0 || strncmp(line, "iface eth0 ", 11) == 0) {
+                in_eth0 = 1;
+                if (!wrote_eth0) {
+                    wrote_eth0 = 1;
+                    if (strcmp(nc->eth_mode, "static") == 0) {
+                        opos += (size_t)snprintf(outbuf + opos, sizeof(outbuf) - opos,
+                            "auto eth0\niface eth0 inet static\n\taddress %s\n\tnetmask %s\n",
+                            nc->static_ip, nc->static_netmask[0] ? nc->static_netmask : "255.255.255.0");
+                        if (nc->static_gateway[0]) {
+                            opos += (size_t)snprintf(outbuf + opos, sizeof(outbuf) - opos, "\tgateway %s\n", nc->static_gateway);
+                        }
+                        if (mac[0]) {
+                            opos += (size_t)snprintf(outbuf + opos, sizeof(outbuf) - opos, "\thwaddress ether %s\n", mac);
+                        }
+                    } else {
+                        opos += (size_t)snprintf(outbuf + opos, sizeof(outbuf) - opos,
+                            "auto eth0\niface eth0 inet dhcp\n");
+                        if (mac[0]) {
+                            opos += (size_t)snprintf(outbuf + opos, sizeof(outbuf) - opos, "\thwaddress ether %s\n", mac);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (in_eth0) {
+                if (line[0] == '\t' || line[0] == ' ') continue;
+                in_eth0 = 0;
+            }
+            if (opos + strlen(line) + 1 < sizeof(outbuf)) {
+                memcpy(outbuf + opos, line, strlen(line));
+                opos += strlen(line);
+                outbuf[opos] = '\0';
+            }
+        }
+        fclose(inf);
+        if (wrote_eth0) {
+            FILE* wf = fopen("/etc/network/interfaces", "wb");
+            if (wf) { fwrite(outbuf, 1, opos, wf); fclose(wf); }
+        }
+    }
+    // Stop any running udhcpc on eth0
+    FILE* pf = fopen("/var/run/udhcpc.eth0.pid", "r");
+    if (pf) {
+        int upid = 0;
+        if (fscanf(pf, "%d", &upid) == 1 && upid > 1) kill((pid_t)upid, SIGTERM);
+        fclose(pf);
+        unlink("/var/run/udhcpc.eth0.pid");
+    }
+    unlink("/tmp/librenode_dhcp_fallback");
+    if (strcmp(nc->eth_mode, "static") == 0) {
+        char cidr[48];
+        snprintf(cidr, sizeof(cidr), "%s/%d", nc->static_ip, asl_netmask_to_prefix(nc->static_netmask));
+        char* f_argv[] = { (char*)"ip", (char*)"addr", (char*)"flush", (char*)"dev", (char*)"eth0", NULL };
+        char* a_argv[] = { (char*)"ip", (char*)"addr", (char*)"add", cidr, (char*)"dev", (char*)"eth0", NULL };
+        char* u_argv[] = { (char*)"ip", (char*)"link", (char*)"set", (char*)"eth0", (char*)"up", NULL };
+        (void)asl_run_exec_capture("ip", f_argv, NULL, 0);
+        (void)asl_run_exec_capture("ip", a_argv, NULL, 0);
+        (void)asl_run_exec_capture("ip", u_argv, NULL, 0);
+        if (nc->static_gateway[0]) {
+            char gwbuf[32];
+            snprintf(gwbuf, sizeof(gwbuf), "%.31s", nc->static_gateway);
+            char* r_argv[] = { (char*)"ip", (char*)"route", (char*)"replace", (char*)"default", (char*)"via", gwbuf, (char*)"dev", (char*)"eth0", NULL };
+            (void)asl_run_exec_capture("ip", r_argv, NULL, 0);
+        }
+        if (dhcp_fallback_en && access("/etc/init.d/S99librenode", X_OK) == 0) {
+            char* fb_argv[] = { (char*)"/etc/init.d/S99librenode", (char*)"dhcp-fallback", NULL };
+            (void)asl_run_exec_capture("/etc/init.d/S99librenode", fb_argv, NULL, 0);
+        }
+    } else {
+        char hopt[64];
+        snprintf(hopt, sizeof(hopt), "hostname:%s", nc->hostname[0] ? nc->hostname : "librenode");
+        char* u_argv[] = {
+            (char*)"/sbin/udhcpc", (char*)"-i", (char*)"eth0", (char*)"-x", hopt,
+            (char*)"-s", (char*)"/usr/share/udhcpc/default.script",
+            (char*)"-p", (char*)"/var/run/udhcpc.eth0.pid", (char*)"-b", NULL
+        };
+        (void)asl_run_exec_capture("/sbin/udhcpc", u_argv, NULL, 0);
+    }
+    _exit(0);
+}
+
+static int asl_is_ui_path(const char* path) {
+    if (!path) return 0;
+    return strcmp(path, "/") == 0 ||
+           strcmp(path, "/index.html") == 0 ||
+           strcmp(path, "/allstar_node") == 0 ||
+           strcmp(path, "/allstar_rf") == 0 ||
+           strcmp(path, "/allstar_links") == 0 ||
+           strcmp(path, "/allstar_dtmf") == 0 ||
+           strcmp(path, "/announcements") == 0 ||
+           strcmp(path, "/network") == 0 ||
+           strcmp(path, "/security") == 0 ||
+           strcmp(path, "/guide") == 0;
+}
 
 static void dtmf_log_push(AllstarDaemon* d, const char* source, const char* digits, const char* result) {
     if (d->dtmf_log_cnt >= ASL_DTMF_LOG_MAX) {
@@ -244,6 +1581,8 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
         } else if (strcmp(m->action, "cw_id") == 0) {
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
+            d->last_cw_id_ts = time(NULL);
+            d->cw_id_activity_seen = 0;
             d->last_tx_audio_ms = asl_now_ms();
             d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Macro '%s': Triggered CW ID '%s'", m->label, d->cfg.cw_id_text);
@@ -257,6 +1596,12 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
             d->last_tx_audio_ms = asl_now_ms();
             d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Macro '%s': Announced %d active link(s)", m->label, cnt);
+        } else if (strcmp(m->action, "announce_ip") == 0) {
+            asl_trigger_ip_announce_locked(d, NULL, NULL, 0, "Macro IP", msg, sizeof(msg));
+        } else if (strcmp(m->action, "announce_time") == 0) {
+            asl_trigger_time_announce_locked(d, d->cfg.wx_announce_en && d->cfg.wx_with_time_en, "Macro Time", msg, sizeof(msg));
+        } else if (strcmp(m->action, "announce_weather") == 0) {
+            asl_trigger_weather_announce_locked(d, "Macro Weather", msg, sizeof(msg));
         } else if (strcmp(m->action, "toggle_tx_inhibit") == 0) {
             d->cfg.tx_inhibit = !d->cfg.tx_inhibit;
             if (d->cfg.tx_inhibit) allstar_fpga_set_ptt(&d->fpga, &d->cfg, 0);
@@ -351,6 +1696,8 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
         } else {
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             allstar_fpga_trigger_cw(&d->fpga, &d->cfg, d->cfg.cw_id_text);
+            d->last_cw_id_ts = time(NULL);
+            d->cw_id_activity_seen = 0;
             d->last_tx_audio_ms = asl_now_ms();
             d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
             snprintf(msg, sizeof(msg), "Sent CW ID (*80): %s", d->cfg.cw_id_text);
@@ -359,16 +1706,19 @@ static void allstar_exec_dtmf_locked(AllstarDaemon* d, const char* source, const
         if (!d->cfg.dtmf_allow_status) {
             snprintf(msg, sizeof(msg), "Blocked: *81 time announce disabled");
         } else {
-            time_t now = time(NULL);
-            struct tm lt;
-            localtime_r(&now, &lt);
-            char cw[24];
-            snprintf(cw, sizeof(cw), "%02d%02d", lt.tm_hour, lt.tm_min);
-            allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
-            allstar_fpga_trigger_cw(&d->fpga, &d->cfg, cw);
-            d->last_tx_audio_ms = asl_now_ms();
-            d->tx_hold_until_ms = d->last_tx_audio_ms + 250;
-            snprintf(msg, sizeof(msg), "Announced local time (*81): %02d:%02d", lt.tm_hour, lt.tm_min);
+            asl_trigger_time_announce_locked(d, 0, "Time (*81)", msg, sizeof(msg));
+        }
+    } else if (strcmp(cmd, "*82") == 0 || strcmp(cmd, "*A1") == 0) {
+        if (!d->cfg.dtmf_allow_status) {
+            snprintf(msg, sizeof(msg), "Blocked: %s IP announce disabled", cmd);
+        } else {
+            asl_trigger_ip_announce_locked(d, NULL, NULL, 0, "IP (*82)", msg, sizeof(msg));
+        }
+    } else if (strcmp(cmd, "*83") == 0 || strcmp(cmd, "*A2") == 0) {
+        if (!d->cfg.dtmf_allow_status) {
+            snprintf(msg, sizeof(msg), "Blocked: %s weather announce disabled", cmd);
+        } else {
+            asl_trigger_weather_announce_locked(d, "Weather (*83)", msg, sizeof(msg));
         }
     } else {
         snprintf(msg, sizeof(msg), "Unknown DTMF command '%s'", cmd);
@@ -478,6 +1828,7 @@ static void* allstar_dsp_thread(void* arg) {
                 if ((uint32_t)(now_ms - d->sql_open_since_ms) >= 120U) {
                     double dkhz = allstar_dev_meter_feed(&d->dev_meter, rx_pcm + rx_accum, got, d->cfg.rx_audio_gain);
                     if (dkhz > d->net_tx_max_dev) d->net_tx_max_dev = dkhz;
+                    if (d->parrot_recording && dkhz > d->parrot_max_dev_khz) d->parrot_max_dev_khz = dkhz;
                 }
                 allstar_audio_dsp_rx(&d->adsp, rx_pcm + rx_accum, got, d->cfg.hpf_en, d->cfg.deemph_en, d->cfg.rx_ctcss_hz);
                 // Post-DSP ITU-T Q.24 Goertzel DTMF decoder (clean 750 us de-emphasized & PL-stripped audio!)
@@ -502,6 +1853,8 @@ static void* allstar_dsp_thread(void* arg) {
                     d->parrot_armed = 0;
                     d->parrot_recording = 1;
                     d->parrot_len = 0;
+                    d->parrot_max_dev_khz = 0.0;
+                    d->parrot_fb_pending = 0;
                 }
                 if (d->parrot_recording && d->parrot_buf) {
                     int space = ASL_PARROT_MAX_SMP - d->parrot_len;
@@ -572,19 +1925,10 @@ static void* allstar_dsp_thread(void* arg) {
                 d->parrot_pos         = 400;
                 d->parrot_len        -= 400;
                 d->parrot_due_ms      = now_ms + 220;
-                // Compute RMS & peak stats (and optionally dump WAV for bench audio inspection)
+                // Analyze active speech RMS, clipping & peak FM deviation (AllStar 55553 style)
                 int pcnt = d->parrot_len - d->parrot_pos;
                 if (pcnt > 0 && d->parrot_buf) {
-                    double acc = 0.0; int pk = 0;
-                    for (int i = 0; i < pcnt; ++i) {
-                        int v = d->parrot_buf[d->parrot_pos + i];
-                        int av = v < 0 ? -v : v;
-                        if (av > pk) pk = av;
-                        acc += (double)v * (double)v;
-                    }
-                    double rms = sqrt(acc / (double)pcnt);
-                    fprintf(stderr, "allstar: parrot RX %.2fs (%d smp) rms=%.0f peak=%d (%.1f dBFS)\n",
-                            pcnt / 8000.0, pcnt, rms, pk, 20.0 * log10(fmax(1.0, rms) / 32768.0));
+                    asl_parrot_analyze_and_prep_locked(d, d->parrot_pos, pcnt);
                     const char* dump_path = getenv("ALLSTAR_DUMP_PARROT");
                     if (dump_path && *dump_path) asl_write_wav_8k(dump_path, d->parrot_buf + d->parrot_pos, pcnt);
                 }
@@ -635,6 +1979,39 @@ static void* allstar_dsp_thread(void* arg) {
                         uint16_t ur_delta = (uint16_t)(d->hw_st.tx_underruns - d->parrot_tx_underrun_start);
                         fprintf(stderr, "allstar: parrot TX done (tx_underruns_delta=%u)\n", (unsigned)ur_delta);
                         d->parrot_playing = 0;
+                        allstar_audio_dsp_reset_tx(&d->adsp);
+                        if (d->parrot_fb_pending) {
+                            d->parrot_fb_pending = 0;
+                            asl_trigger_parrot_feedback_locked(d);
+                            want_tx = 1;
+                            d->last_tx_audio_ms = now_ms;
+                        }
+                    }
+                }
+            }
+        } else if (d->voice_playing && d->voice_buf) {
+            want_tx = 1;
+            d->last_tx_audio_ms = now_ms;
+            if ((int32_t)(now_ms - d->voice_due_ms) >= 0) {
+                if (!d->voice_prekey_done) {
+                    static const int16_t zeros[320] = {0};
+                    allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
+                    allstar_audio_dsp_reset_tx(&d->adsp);
+                    allstar_fpga_push_tx_audio(&d->fpga, zeros, 320, 1.0);
+                    d->voice_prekey_done = 1;
+                } else {
+                    int rem = d->voice_len - d->voice_pos;
+                    if (rem > 0) {
+                        int chunk = (rem < tx_fill_room) ? rem : tx_fill_room;
+                        if (chunk > 0) {
+                            int16_t tx_proc[384];
+                            allstar_audio_dsp_tx(&d->adsp, d->voice_buf + d->voice_pos, tx_proc, chunk,
+                                                 d->cfg.tx_audio_gain, d->cfg.hpf_en, d->cfg.preemph_en);
+                            allstar_fpga_push_tx_audio(&d->fpga, tx_proc, chunk, 1.0);
+                            d->voice_pos += chunk;
+                        }
+                    } else if (d->hw_st.tx_fifo_lvl == 0) {
+                        d->voice_playing = 0;
                         allstar_audio_dsp_reset_tx(&d->adsp);
                     }
                 }
@@ -713,11 +2090,107 @@ static void* allstar_dsp_thread(void* arg) {
             }
         }
 
-        // Periodic FCC Part 97.119 CW Station ID (with 240 ms pre-key lead-in from standby)
-        if (d->cfg.cw_id_en && d->cfg.cw_id_interval_sec >= 60 && !eff_cor &&
-            (now - d->last_cw_id_ts) >= d->cfg.cw_id_interval_sec) {
+        // Watch /tmp/librenode_dhcp_lease for fresh DHCP leases and auto-announce IP over RF TX
+        asl_poll_dhcp_lease_locked(d, now, now_ms);
+        if (d->dhcp_ip_pending && (int32_t)(now_ms - d->dhcp_ip_due_ms) >= 0) {
+            if (!d->cfg.announce_ip_on_dhcp || d->cfg.tx_inhibit) {
+                d->dhcp_ip_pending = 0;
+            } else if (!eff_cor && !d->fpga.ptt_state && !d->parrot_playing &&
+                       !d->parrot_recording && !d->voice_playing && !d->cw_fire_pending && !d->hw_st.cw_busy) {
+                d->dhcp_ip_pending = 0;
+                char amsg[128] = "";
+                asl_trigger_ip_announce_locked(d, d->dhcp_ip_str, d->dhcp_ip_iface, 1, "DHCP IP", amsg, sizeof(amsg));
+                dtmf_log_push(d, "dhcp", "DHCP", amsg);
+                snprintf(d->status_msg, sizeof(d->status_msg), "%.127s", amsg);
+                want_tx = 1;
+            } else {
+                d->dhcp_ip_due_ms = now_ms + 1000U;
+            }
+        }
+
+        // Background Weather pre-refresh (non-blocking thread) & Scheduled Time/Weather announcements
+        if ((d->cfg.wx_announce_en || (d->cfg.time_announce_en && d->cfg.wx_with_time_en)) && !d->wx_fetching) {
+            int need_wx = (!d->wx_cache.valid && (now - d->last_wx_refresh_try) >= 60) ||
+                          (d->wx_cache.valid && (now - d->wx_cache.fetched_ts) >= 900 && (now - d->last_wx_refresh_try) >= 120);
+            if (need_wx) asl_wx_start_async_locked(d);
+        }
+        if ((d->cfg.time_announce_en || d->cfg.wx_announce_en) && !d->cfg.tx_inhibit) {
+            struct tm ltm;
+            asl_local_tm(now, d->cfg.time_tz_offset_min, &ltm);
+            int quiet = asl_in_quiet_hours(ltm.tm_hour, d->cfg.time_quiet_start_hr, d->cfg.time_quiet_end_hr);
+            if (!quiet) {
+                if (d->cfg.time_announce_en) {
+                    int mkey = ltm.tm_yday * 1440 + ltm.tm_hour * 60 + ltm.tm_min;
+                    int due = 0;
+                    if (strcmp(d->cfg.time_announce_mode, "half_hourly") == 0) {
+                        if ((ltm.tm_min == 0 || ltm.tm_min == 30) && ltm.tm_sec <= 10 && mkey != d->last_time_sched_key) due = 1;
+                    } else if (strcmp(d->cfg.time_announce_mode, "interval") == 0) {
+                        int iv = d->cfg.time_announce_interval_min;
+                        if (iv < 5) iv = 5;
+                        if (d->last_time_interval_ts > 0 && (now - d->last_time_interval_ts) >= (time_t)iv * 60) due = 1;
+                    } else {
+                        int tmin = d->cfg.time_announce_minute;
+                        if (tmin < 0 || tmin > 59) tmin = 0;
+                        if (ltm.tm_min == tmin && ltm.tm_sec <= 10 && mkey != d->last_time_sched_key) due = 1;
+                    }
+                    if (due) {
+                        d->last_time_sched_key = mkey;
+                        d->last_time_interval_ts = now;
+                        d->sched_time_pending = 1;
+                    }
+                }
+                if (d->cfg.wx_announce_en && !(d->cfg.time_announce_en && d->cfg.wx_with_time_en)) {
+                    int wiv = d->cfg.wx_announce_interval_min;
+                    if (wiv < 15) wiv = 15;
+                    if (d->last_wx_interval_ts > 0 && (now - d->last_wx_interval_ts) >= (time_t)wiv * 60) {
+                        d->last_wx_interval_ts = now;
+                        d->sched_wx_pending = 1;
+                    }
+                }
+            }
+        }
+        if (!d->cfg.tx_inhibit && (d->sched_time_pending || d->sched_wx_pending)) {
+            int chan_idle = (!eff_cor && !d->fpga.ptt_state && !d->parrot_playing && !d->parrot_recording &&
+                             !d->voice_playing && !d->cw_fire_pending && !d->hw_st.cw_busy &&
+                             allstar_net_rx_avail(&d->net) == 0);
+            if (chan_idle && d->sched_time_pending) {
+                d->sched_time_pending = 0;
+                char amsg[128] = "";
+                asl_trigger_time_announce_locked(d, d->cfg.wx_announce_en && d->cfg.wx_with_time_en,
+                                                 "Scheduled Time", amsg, sizeof(amsg));
+                dtmf_log_push(d, "sched", "TIME", amsg);
+                snprintf(d->status_msg, sizeof(d->status_msg), "%.127s", amsg);
+                want_tx = 1;
+            } else if (chan_idle && d->sched_wx_pending) {
+                d->sched_wx_pending = 0;
+                char amsg[128] = "";
+                asl_trigger_weather_announce_locked(d, "Scheduled WX", amsg, sizeof(amsg));
+                dtmf_log_push(d, "sched", "WX", amsg);
+                snprintf(d->status_msg, sizeof(d->status_msg), "%.127s", amsg);
+                want_tx = 1;
+            }
+        }
+
+        // Activity-Only FCC Part 97.119 CW Station ID:
+        // Announces ONLY on/during real keyups (local COR or non-CW RF TX); completely silent when idle!
+        int non_cw_tx_active = (want_tx || d->beep_fire_pending || d->test_carrier_active);
+        if (eff_cor || non_cw_tx_active) {
+            d->cw_id_activity_seen = 1;
+            d->last_keyup_activity_ms = now_ms;
+        }
+        uint32_t cw_tail_win_ms = (uint32_t)((d->cfg.hang_ms > 0 ? d->cfg.hang_ms : 350) + 1500);
+        int in_keyup_window = d->cw_id_activity_seen &&
+                              (non_cw_tx_active ||
+                               (int32_t)(now_ms - d->last_keyup_activity_ms) <= (int32_t)cw_tail_win_ms);
+        if (d->cfg.cw_id_en && !d->cfg.tx_inhibit && d->cfg.cw_id_text[0] &&
+            d->cfg.cw_id_interval_sec >= 60 && in_keyup_window &&
+            !eff_cor && !d->cw_fire_pending && !d->hw_st.cw_busy &&
+            !d->courtesy_pending && !d->beep_fire_pending && !d->hw_st.beep_busy &&
+            !d->voice_playing && !d->parrot_playing &&
+            (d->last_cw_id_ts == 0 || (now - d->last_cw_id_ts) >= d->cfg.cw_id_interval_sec)) {
             int was_ptt = d->fpga.ptt_state;
             d->last_cw_id_ts = now;
+            d->cw_id_activity_seen = 0;
             allstar_fpga_set_ptt(&d->fpga, &d->cfg, 1);
             uint32_t lead_ms = was_ptt ? 40U : 240U;
             d->cw_fire_pending = 1;
@@ -871,6 +2344,50 @@ static int apply_wifi_config(const char* ssid, const char* psk, char* err, size_
 // ----------------------------------------------------------------------------
 // Status JSON builder & HTTP Request Handler (:8090)
 // ----------------------------------------------------------------------------
+static void build_weather_json(AllstarDaemon* d, char* out, size_t sz) {
+    pthread_mutex_lock(&d->lock);
+    AslWeatherData w = d->wx_cache;
+    int fetching = d->wx_fetching;
+    int metric = d->cfg.wx_metric;
+    int tz_min = d->cfg.time_tz_offset_min;
+    int use_24h = d->cfg.time_use_24h;
+    int qstart = d->cfg.time_quiet_start_hr;
+    int qend = d->cfg.time_quiet_end_hr;
+    pthread_mutex_unlock(&d->lock);
+
+    struct tm lt;
+    asl_local_tm(time(NULL), tz_min, &lt);
+    char ltime[40];
+    if (use_24h) {
+        snprintf(ltime, sizeof(ltime), "%02d:%02d%s", lt.tm_hour, lt.tm_min, tz_min == 0 ? " UTC" : "");
+    } else {
+        int h12 = lt.tm_hour % 12;
+        if (h12 == 0) h12 = 12;
+        snprintf(ltime, sizeof(ltime), "%d:%02d %s", h12, lt.tm_min, lt.tm_hour < 12 ? "AM" : "PM");
+    }
+    int in_quiet = asl_in_quiet_hours(lt.tm_hour, qstart, qend);
+
+    char esrc[48], estn[96], esky[48], epre[48], esum[320], eerr[256];
+    allstar_json_esc(w.source_used, esrc, sizeof(esrc));
+    allstar_json_esc(w.station, estn, sizeof(estn));
+    allstar_json_esc(w.sky, esky, sizeof(esky));
+    allstar_json_esc(w.precip, epre, sizeof(epre));
+    allstar_json_esc(w.summary, esum, sizeof(esum));
+    allstar_json_esc(w.error, eerr, sizeof(eerr));
+
+    snprintf(out, sz,
+             "{\"ok\":true,\"valid\":%s,\"fetching\":%s,\"fetched_ts\":%lld,"
+             "\"source_used\":\"%s\",\"station\":\"%s\","
+             "\"temp_f\":%.1f,\"temp_c\":%.1f,\"humidity_pct\":%d,"
+             "\"wind_mph\":%.1f,\"wind_gust_mph\":%.1f,\"wind_deg\":%d,\"wind_dir\":\"%s\","
+             "\"sky\":\"%s\",\"precip\":\"%s\",\"summary\":\"%s\",\"error\":\"%s\","
+             "\"metric\":%s,\"local_time\":\"%s\",\"in_quiet_hours\":%s}",
+             w.valid ? "true" : "false", fetching ? "true" : "false", (long long)w.fetched_ts,
+             esrc, estn, w.temp_f, w.temp_c, w.humidity_pct,
+             w.wind_mph, w.wind_gust_mph, w.wind_deg, asl_wx_compass_short(w.wind_deg),
+             esky, epre, esum, eerr, metric ? "true" : "false", ltime, in_quiet ? "true" : "false");
+}
+
 static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     pthread_mutex_lock(&d->lock);
     char e_msg[256], e_iax[192], e_el[256], e_node[48], e_cs[48], e_elcs[48];
@@ -940,6 +2457,7 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     if (d->hw_st.ptt_active) {
         if (d->test_carrier_active) node_tx_src = "Test Carrier";
         else if (d->parrot_playing) node_tx_src = "Parrot";
+        else if (d->voice_playing) node_tx_src = "Voice Announce";
         else if (d->hw_st.cw_busy || d->cw_fire_pending) node_tx_src = "CW ID";
         else if (d->hw_st.beep_busy || d->beep_fire_pending) node_tx_src = "Roger Beep";
         else if (net_rx_keyed || net_rx_dbfs > -58.0) node_tx_src = "AllStar Audio";
@@ -949,10 +2467,23 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
     allstar_json_esc(codec_warn_buf, e_cwarn, sizeof(e_cwarn));
     allstar_json_esc(d->net.last_link_alert, e_lalert, sizeof(e_lalert));
     const char* active_codec_str = active_fmt ? asl_codec_name(active_fmt) : (any_established ? "UNDETECTED" : (any_link ? "CONNECTING" : "IDLE"));
+    long long eff_rx_if_hz = 0, eff_tx_if_hz = 0;
+    allstar_fpga_eff_if_hz(&d->fpga, &d->cfg, &eff_rx_if_hz, &eff_tx_if_hz, NULL);
+    double st_trim = 1.0 + (d->cfg.ppm_trim * 1e-6);
+    double eff_rx_lo_mhz = d->cfg.rx_freq_mhz * st_trim - (double)eff_rx_if_hz * 1e-6;
+    double eff_tx_lo_mhz = d->cfg.tx_freq_mhz * st_trim - (double)eff_tx_if_hz * 1e-6;
+    char cur_ip[32] = "", cur_if[24] = "", e_ip[64], e_if[48];
+    (void)asl_get_local_ipv4(cur_ip, sizeof(cur_ip), cur_if, sizeof(cur_if));
+    allstar_json_esc(cur_ip, e_ip, sizeof(e_ip));
+    allstar_json_esc(cur_if, e_if, sizeof(e_if));
+    int dhcp_fb = (access("/tmp/librenode_dhcp_fallback", F_OK) == 0) ? 1 : 0;
     size_t pos = 0;
     pos += (size_t)snprintf(out + pos, (pos < sz) ? (sz - pos) : 0,
-        "{\"ok\":true,\"sim_mode\":%s,\"fpga_version\":\"0x%08X\","
+        "{\"ok\":true,\"sim_mode\":%s,\"fpga_version\":\"0x%08X\",\"tunable_if\":%s,"
+        "\"ip_addr\":\"%s\",\"ip_iface\":\"%s\",\"dhcp_fallback\":%s,"
         "\"rx_freq_mhz\":%.6f,\"tx_freq_mhz\":%.6f,\"bw_khz\":%.1f,"
+        "\"rx_if_khz\":%.1f,\"tx_if_khz\":%.1f,\"rx_lo_mhz\":%.6f,\"tx_lo_mhz\":%.6f,"
+        "\"rx_rf_bw_khz\":%.0f,\"tx_rf_bw_khz\":%.0f,"
         "\"tx_port\":%d,\"rx_port\":%d,\"tx_inhibit\":%s,"
         "\"ptt_active\":%s,\"node_tx_keyed\":%s,\"node_tx_source\":\"%s\","
         "\"net_rx_keyed\":%s,\"net_tx_keyed\":%s,"
@@ -975,7 +2506,11 @@ static void build_status_json(AllstarDaemon* d, char* out, size_t sz) {
         "\"echolink_registered\":%s,\"echolink_reg_status\":\"%s\","
         "\"status_msg\":\"%s\",\"links\":[",
         d->fpga.sim_mode ? "true" : "false", d->fpga.version,
+        (d->fpga.version >= 0x00010200U) ? "true" : "false",
+        e_ip, e_if, dhcp_fb ? "true" : "false",
         d->cfg.rx_freq_mhz, d->cfg.tx_freq_mhz, d->cfg.bw_narrow ? 12.5 : 25.0,
+        (double)eff_rx_if_hz / 1000.0, (double)eff_tx_if_hz / 1000.0, eff_rx_lo_mhz, eff_tx_lo_mhz,
+        (double)asl_calc_rf_bw_hz(eff_rx_if_hz) / 1000.0, (double)asl_calc_rf_bw_hz(eff_tx_if_hz) / 1000.0,
         d->cfg.tx_port, d->cfg.rx_port, d->cfg.tx_inhibit ? "true" : "false",
         d->hw_st.ptt_active ? "true" : "false", d->hw_st.ptt_active ? "true" : "false", node_tx_src,
         net_rx_keyed ? "true" : "false", net_tx_keyed ? "true" : "false",
@@ -1224,7 +2759,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
     asl_https_load(&hc);
 
     // Optional Force-HTTPS redirect for plain HTTP browser hits when cert is installed
-    if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) &&
+    if (strcmp(method, "GET") == 0 && asl_is_ui_path(path) &&
         hc.force_https && !is_https && asl_https_cert_present()) {
         char host[128] = "";
         asl_extract_host_hdr(req, host, sizeof(host));
@@ -1250,7 +2785,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
 
     if (strcmp(method, "OPTIONS") == 0) {
         send_http_json(cfd, 200, "OK", "{\"ok\":true}");
-    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+    } else if (strcmp(method, "GET") == 0 && asl_is_ui_path(path)) {
         send_http_html_file(cfd, g_html_path);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/auth/status") == 0) {
         char cs[16] = "", pcs[16] = "";
@@ -1753,6 +3288,122 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                 send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing servers or sync_now field\"}");
             }
         }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/admin/network") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            AslNetCfg nc;
+            asl_net_cfg_load(&nc, g_asl.fpga.sim_mode);
+            char act_ip[32] = "", act_mask[32] = "", act_gw[32] = "", act_if[24] = "eth0";
+            char mac[32] = "", carr[8] = "0";
+            asl_get_iface_ipv4_mask("eth0", act_ip, sizeof(act_ip), act_mask, sizeof(act_mask));
+            if (!act_ip[0]) {
+                (void)asl_get_local_ipv4(act_ip, sizeof(act_ip), act_if, sizeof(act_if));
+                if (act_if[0]) asl_get_iface_ipv4_mask(act_if, act_ip, sizeof(act_ip), act_mask, sizeof(act_mask));
+            }
+            asl_get_iface_gw("eth0", act_gw, sizeof(act_gw));
+            asl_read_sysfs_str("/sys/class/net/eth0/address", mac, sizeof(mac));
+            asl_read_sysfs_str("/sys/class/net/eth0/carrier", carr, sizeof(carr));
+            int dhcp_fb_act = (access("/tmp/librenode_dhcp_fallback", F_OK) == 0) ? 1 : 0;
+            pthread_mutex_lock(&g_asl.lock);
+            int fb_en = g_asl.cfg.dhcp_fallback_en;
+            int ann_en = g_asl.cfg.announce_ip_on_dhcp;
+            char veng[16];
+            snprintf(veng, sizeof(veng), "%s", g_asl.cfg.ip_voice_engine[0] ? g_asl.cfg.ip_voice_engine : "tmc0281");
+            pthread_mutex_unlock(&g_asl.lock);
+            char resp[1024];
+            snprintf(resp, sizeof(resp),
+                     "{\"ok\":true,\"eth_mode\":\"%s\",\"static_ip\":\"%s\",\"static_netmask\":\"%s\","
+                     "\"static_gateway\":\"%s\",\"hostname\":\"%s\","
+                     "\"dhcp_fallback_en\":%s,\"announce_ip_on_dhcp\":%s,\"ip_voice_engine\":\"%s\",\"voice_engine\":\"%s\",\"dhcp_fallback_active\":%s,"
+                     "\"active_ip\":\"%s\",\"active_netmask\":\"%s\",\"active_gateway\":\"%s\","
+                     "\"active_iface\":\"%s\",\"eth_mac\":\"%s\",\"eth_carrier\":%s}",
+                     nc.eth_mode, nc.static_ip, nc.static_netmask, nc.static_gateway, nc.hostname,
+                     fb_en ? "true" : "false", ann_en ? "true" : "false", veng, veng, dhcp_fb_act ? "true" : "false",
+                     act_ip, act_mask, act_gw, act_if, mac, (carr[0] == '1') ? "true" : "false");
+            send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/admin/network") == 0) {
+        if (!asl_role_is_admin(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Administrator privileges required\"}");
+        } else {
+            AslNetCfg nc;
+            asl_net_cfg_load(&nc, g_asl.fpga.sim_mode);
+            char mode_in[16] = "", ip_in[32] = "", nm_in[32] = "", gw_in[32] = "", hn_in[40] = "";
+            int has_mode = (asl_jstr(body, "eth_mode", mode_in, sizeof(mode_in)) == 0);
+            int has_ip   = (asl_jstr(body, "static_ip", ip_in, sizeof(ip_in)) == 0);
+            int has_nm   = (asl_jstr(body, "static_netmask", nm_in, sizeof(nm_in)) == 0);
+            int has_gw   = (asl_jstr(body, "static_gateway", gw_in, sizeof(gw_in)) == 0);
+            int has_hn   = (asl_jstr(body, "hostname", hn_in, sizeof(hn_in)) == 0);
+            int fb_en = -1, ann_en = -1, apply_now = 0;
+            int has_fb  = (asl_jbool(body, "dhcp_fallback_en", &fb_en) == 0);
+            int has_ann = (asl_jbool(body, "announce_ip_on_dhcp", &ann_en) == 0);
+            char veng_in[16] = "";
+            int has_veng = (asl_jstr(body, "ip_voice_engine", veng_in, sizeof(veng_in)) == 0);
+            if (!has_veng) has_veng = (asl_jstr(body, "voice_engine", veng_in, sizeof(veng_in)) == 0);
+            (void)asl_jbool(body, "apply_now", &apply_now);
+
+            const char* err_s = NULL;
+            if (has_mode) {
+                if (strcmp(mode_in, "dhcp") != 0 && strcmp(mode_in, "static") != 0) {
+                    err_s = "eth_mode must be 'dhcp' or 'static'";
+                } else {
+                    snprintf(nc.eth_mode, sizeof(nc.eth_mode), "%s", mode_in);
+                }
+            }
+            if (!err_s && has_ip) snprintf(nc.static_ip, sizeof(nc.static_ip), "%.31s", ip_in);
+            if (!err_s && has_nm) snprintf(nc.static_netmask, sizeof(nc.static_netmask), "%.31s", nm_in);
+            if (!err_s && has_gw) snprintf(nc.static_gateway, sizeof(nc.static_gateway), "%.31s", gw_in);
+            if (!err_s && has_hn && hn_in[0]) {
+                if (!asl_valid_hostname(hn_in)) err_s = "Invalid hostname (use 1-32 letters, digits, or hyphens)";
+                else snprintf(nc.hostname, sizeof(nc.hostname), "%.39s", hn_in);
+            }
+            if (!err_s && strcmp(nc.eth_mode, "static") == 0) {
+                if (!asl_valid_ipv4(nc.static_ip)) err_s = "Invalid static IPv4 address";
+                else if (!asl_valid_netmask(nc.static_netmask)) err_s = "Invalid subnet mask (e.g. 255.255.255.0)";
+                else if (nc.static_gateway[0] && !asl_valid_ipv4(nc.static_gateway)) err_s = "Invalid default gateway IPv4 address";
+            }
+            if (err_s) {
+                char resp[256];
+                snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", err_s);
+                send_http_json(cfd, 400, "Bad Request", resp);
+            } else {
+                pthread_mutex_lock(&g_asl.lock);
+                if (has_fb)  g_asl.cfg.dhcp_fallback_en = fb_en ? 1 : 0;
+                if (has_ann) g_asl.cfg.announce_ip_on_dhcp = ann_en ? 1 : 0;
+                if (has_veng && asl_valid_voice_engine(veng_in)) {
+                    snprintf(g_asl.cfg.ip_voice_engine, sizeof(g_asl.cfg.ip_voice_engine), "%s", veng_in);
+                }
+                int eff_fb = g_asl.cfg.dhcp_fallback_en;
+                int eff_ann = g_asl.cfg.announce_ip_on_dhcp;
+                char eff_veng[16];
+                snprintf(eff_veng, sizeof(eff_veng), "%s", g_asl.cfg.ip_voice_engine[0] ? g_asl.cfg.ip_voice_engine : "tmc0281");
+                (void)allstar_config_save(&g_asl.cfg);
+                pthread_mutex_unlock(&g_asl.lock);
+                if (asl_net_cfg_save(&nc, g_asl.fpga.sim_mode) != 0) {
+                    send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Failed to persist Ethernet config to U-Boot env\"}");
+                } else {
+                    char det[160];
+                    snprintf(det, sizeof(det), "eth0=%s%s%s fallback=%d voice_ip=%d ip_engine=%s apply=%d",
+                             nc.eth_mode, (strcmp(nc.eth_mode, "static") == 0) ? " " : "",
+                             (strcmp(nc.eth_mode, "static") == 0) ? nc.static_ip : "",
+                             eff_fb, eff_ann, eff_veng, apply_now);
+                    asl_access_log(client_ip, req_user, "admin", "NET_CONFIG", det);
+                    char resp[512];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":true,\"eth_mode\":\"%s\",\"static_ip\":\"%s\",\"static_netmask\":\"%s\","
+                             "\"static_gateway\":\"%s\",\"hostname\":\"%s\","
+                             "\"dhcp_fallback_en\":%s,\"announce_ip_on_dhcp\":%s,\"ip_voice_engine\":\"%s\",\"voice_engine\":\"%s\",\"applied_live\":%s}",
+                             nc.eth_mode, nc.static_ip, nc.static_netmask, nc.static_gateway, nc.hostname,
+                             eff_fb ? "true" : "false", eff_ann ? "true" : "false", eff_veng, eff_veng,
+                             (apply_now && !g_asl.fpga.sim_mode) ? "true" : "false");
+                    send_http_json(cfd, 200, "OK", resp);
+                    if (apply_now && !g_asl.fpga.sim_mode) {
+                        asl_net_apply_eth0_bg(&nc, eff_fb);
+                    }
+                }
+            }
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/status") == 0) {
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
@@ -1780,7 +3431,19 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         (void)asl_jstr(body, "rx_gain_mode", next.rx_gain_mode, sizeof(next.rx_gain_mode));
         (void)asl_jint(body, "rx_gain_db", &next.rx_gain_db);
         (void)asl_jdouble(body, "ppm_trim", &next.ppm_trim);
-        (void)asl_jbool(body, "low_if_en", &next.low_if_en);
+        int req_rx_if = (asl_jdouble(body, "rx_if_khz", &next.rx_if_khz) == 0);
+        int req_tx_if = (asl_jdouble(body, "tx_if_khz", &next.tx_if_khz) == 0);
+        (void)asl_jbool(body, "if_split_en", &next.if_split_en);
+        if (asl_jbool(body, "low_if_en", &next.low_if_en) == 0 && !req_rx_if) {
+            next.rx_if_khz = next.low_if_en ? 192.0 : 0.0;
+            if (!req_tx_if) next.tx_if_khz = next.rx_if_khz;
+        }
+        if (next.rx_if_khz < -500.0) next.rx_if_khz = -500.0;
+        if (next.rx_if_khz >  500.0) next.rx_if_khz =  500.0;
+        if (!next.if_split_en) next.tx_if_khz = next.rx_if_khz;
+        if (next.tx_if_khz < -500.0) next.tx_if_khz = -500.0;
+        if (next.tx_if_khz >  500.0) next.tx_if_khz =  500.0;
+        next.low_if_en = (fabs(next.rx_if_khz) >= 0.5 || fabs(next.tx_if_khz) >= 0.5) ? 1 : 0;
         (void)asl_jbool(body, "simplex_rx_lo_pd", &next.simplex_rx_lo_pd);
         (void)asl_jbool(body, "tx_inhibit", &next.tx_inhibit);
         (void)asl_jbool(body, "bench_allow_oob", &next.bench_allow_oob);
@@ -1858,6 +3521,84 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         (void)asl_jbool(body, "dtmf_allow_status", &next.dtmf_allow_status);
         (void)asl_jbool(body, "dtmf_allow_parrot", &next.dtmf_allow_parrot);
         (void)asl_jbool(body, "dtmf_allow_cwid", &next.dtmf_allow_cwid);
+        (void)asl_jbool(body, "announce_ip_on_dhcp", &next.announce_ip_on_dhcp);
+        (void)asl_jbool(body, "dhcp_fallback_en", &next.dhcp_fallback_en);
+        {
+            char veng_in[16] = "", ip_ve[16] = "", tm_ve[16] = "", wx_ve[16] = "";
+            int has_ip_ve = (asl_jstr(body, "ip_voice_engine", ip_ve, sizeof(ip_ve)) == 0 && asl_valid_voice_engine(ip_ve));
+            int has_tm_ve = (asl_jstr(body, "time_voice_engine", tm_ve, sizeof(tm_ve)) == 0 && asl_valid_voice_engine(tm_ve));
+            int has_wx_ve = (asl_jstr(body, "wx_voice_engine", wx_ve, sizeof(wx_ve)) == 0 && asl_valid_voice_engine(wx_ve));
+            if (asl_jstr(body, "voice_engine", veng_in, sizeof(veng_in)) == 0 && asl_valid_voice_engine(veng_in)) {
+                snprintf(next.voice_engine, sizeof(next.voice_engine), "%s", veng_in);
+                if (!has_ip_ve && !has_tm_ve && !has_wx_ve) {
+                    snprintf(next.ip_voice_engine, sizeof(next.ip_voice_engine), "%s", veng_in);
+                    snprintf(next.time_voice_engine, sizeof(next.time_voice_engine), "%s", veng_in);
+                    snprintf(next.wx_voice_engine, sizeof(next.wx_voice_engine), "%s", veng_in);
+                }
+            }
+            if (has_ip_ve) snprintf(next.ip_voice_engine, sizeof(next.ip_voice_engine), "%s", ip_ve);
+            if (has_tm_ve) snprintf(next.time_voice_engine, sizeof(next.time_voice_engine), "%s", tm_ve);
+            if (has_wx_ve) snprintf(next.wx_voice_engine, sizeof(next.wx_voice_engine), "%s", wx_ve);
+            (void)asl_jbool(body, "parrot_feedback_en", &next.parrot_feedback_en);
+            char pr_ve[16] = "";
+            if (asl_jstr(body, "parrot_voice_engine", pr_ve, sizeof(pr_ve)) == 0 && asl_valid_voice_engine(pr_ve)) {
+                snprintf(next.parrot_voice_engine, sizeof(next.parrot_voice_engine), "%s", pr_ve);
+            }
+        }
+        (void)asl_jint(body, "voice_speed_pct", &next.voice_speed_pct);
+        if (next.voice_speed_pct < 65) next.voice_speed_pct = 65;
+        if (next.voice_speed_pct > 150) next.voice_speed_pct = 150;
+        (void)asl_jint(body, "voice_word_gap_ms", &next.voice_word_gap_ms);
+        if (next.voice_word_gap_ms < 15) next.voice_word_gap_ms = 15;
+        if (next.voice_word_gap_ms > 250) next.voice_word_gap_ms = 250;
+
+        (void)asl_jbool(body, "time_announce_en", &next.time_announce_en);
+        {
+            char tm_in[16] = "";
+            if (asl_jstr(body, "time_announce_mode", tm_in, sizeof(tm_in)) == 0 &&
+                (strcmp(tm_in, "hourly") == 0 || strcmp(tm_in, "half_hourly") == 0 || strcmp(tm_in, "interval") == 0)) {
+                snprintf(next.time_announce_mode, sizeof(next.time_announce_mode), "%s", tm_in);
+            }
+        }
+        (void)asl_jint(body, "time_announce_minute", &next.time_announce_minute);
+        if (next.time_announce_minute < 0) next.time_announce_minute = 0;
+        if (next.time_announce_minute > 59) next.time_announce_minute = 59;
+        (void)asl_jint(body, "time_announce_interval_min", &next.time_announce_interval_min);
+        if (next.time_announce_interval_min < 5) next.time_announce_interval_min = 5;
+        if (next.time_announce_interval_min > 1440) next.time_announce_interval_min = 1440;
+        (void)asl_jbool(body, "time_use_24h", &next.time_use_24h);
+        (void)asl_jint(body, "time_tz_offset_min", &next.time_tz_offset_min);
+        if (next.time_tz_offset_min < -720) next.time_tz_offset_min = -720;
+        if (next.time_tz_offset_min > 840) next.time_tz_offset_min = 840;
+        (void)asl_jint(body, "time_quiet_start_hr", &next.time_quiet_start_hr);
+        if (next.time_quiet_start_hr < 0) next.time_quiet_start_hr = 0;
+        if (next.time_quiet_start_hr > 23) next.time_quiet_start_hr = 23;
+        (void)asl_jint(body, "time_quiet_end_hr", &next.time_quiet_end_hr);
+        if (next.time_quiet_end_hr < 0) next.time_quiet_end_hr = 0;
+        if (next.time_quiet_end_hr > 23) next.time_quiet_end_hr = 23;
+
+        (void)asl_jbool(body, "wx_announce_en", &next.wx_announce_en);
+        (void)asl_jbool(body, "wx_with_time_en", &next.wx_with_time_en);
+        (void)asl_jint(body, "wx_announce_interval_min", &next.wx_announce_interval_min);
+        if (next.wx_announce_interval_min < 15) next.wx_announce_interval_min = 15;
+        if (next.wx_announce_interval_min > 1440) next.wx_announce_interval_min = 1440;
+        {
+            char ws_in[24] = "";
+            if (asl_jstr(body, "wx_source", ws_in, sizeof(ws_in)) == 0 &&
+                (strcmp(ws_in, "nws_metar") == 0 || strcmp(ws_in, "open_meteo") == 0 ||
+                 strcmp(ws_in, "wttr") == 0 || strcmp(ws_in, "custom_url") == 0)) {
+                snprintf(next.wx_source, sizeof(next.wx_source), "%s", ws_in);
+            }
+        }
+        (void)asl_jstr(body, "wx_station", next.wx_station, sizeof(next.wx_station));
+        (void)asl_jdouble(body, "wx_lat", &next.wx_lat);
+        if (next.wx_lat < -90.0) next.wx_lat = -90.0;
+        if (next.wx_lat > 90.0) next.wx_lat = 90.0;
+        (void)asl_jdouble(body, "wx_lon", &next.wx_lon);
+        if (next.wx_lon < -180.0) next.wx_lon = -180.0;
+        if (next.wx_lon > 180.0) next.wx_lon = 180.0;
+        (void)asl_jstr(body, "wx_custom_url", next.wx_custom_url, sizeof(next.wx_custom_url));
+        (void)asl_jbool(body, "wx_metric", &next.wx_metric);
         pw_tmp[0] = '\0'; clr_pw = 0;
         if (asl_jbool(body, "clear_dtmf_pin", &clr_pw) == 0 && clr_pw) next.dtmf_pin[0] = '\0';
         else if (asl_jstr(body, "dtmf_pin", pw_tmp, sizeof(pw_tmp)) == 0 && pw_tmp[0]) {
@@ -1876,7 +3617,17 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             send_http_json(cfd, 400, "Bad Request",
                            "{\"ok\":false,\"error\":\"TX frequency is outside 2m/1.25m/70cm/33cm amateur bands (enable bench override only with dummy load)\"}");
         } else {
+            int wx_changed = (strcmp(g_asl.cfg.wx_source, next.wx_source) != 0 ||
+                              strcmp(g_asl.cfg.wx_station, next.wx_station) != 0 ||
+                              strcmp(g_asl.cfg.wx_custom_url, next.wx_custom_url) != 0 ||
+                              fabs(g_asl.cfg.wx_lat - next.wx_lat) > 1e-4 ||
+                              fabs(g_asl.cfg.wx_lon - next.wx_lon) > 1e-4 ||
+                              g_asl.cfg.wx_metric != next.wx_metric);
             g_asl.cfg = next;
+            if (wx_changed) {
+                g_asl.wx_cache.valid = 0;
+                asl_wx_start_async_locked(&g_asl);
+            }
             allstar_fpga_apply_config(&g_asl.fpga, &g_asl.cfg);
             allstar_net_apply_config(&g_asl.net, &g_asl.cfg);
             g_asl.net.iax_last_reg_try = 0;
@@ -1952,6 +3703,112 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         char* j = (char*)malloc(16384);
         if (j) { build_status_json(&g_asl, j, 16384); send_http_json(cfd, 200, "OK", j); free(j); }
         }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/announce_ip") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+        char amsg[128] = "";
+        pthread_mutex_lock(&g_asl.lock);
+        asl_trigger_ip_announce_locked(&g_asl, NULL, NULL, 0, "IP (*82)", amsg, sizeof(amsg));
+        dtmf_log_push(&g_asl, "web", "*82", amsg);
+        snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "%.127s", amsg);
+        asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "ANNOUNCE_IP", amsg);
+        pthread_mutex_unlock(&g_asl.lock);
+        char e[192], resp[256];
+        allstar_json_esc(amsg, e, sizeof(e));
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"message\":\"%s\"}", e);
+        send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/allstar/weather") == 0) {
+        char j[1536];
+        build_weather_json(&g_asl, j, sizeof(j));
+        send_http_json(cfd, 200, "OK", j);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/weather/refresh") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+            pthread_mutex_lock(&g_asl.lock);
+            AllstarConfig cfg_copy = g_asl.cfg;
+            int sim = g_asl.fpga.sim_mode;
+            pthread_mutex_unlock(&g_asl.lock);
+
+            AslWeatherData res;
+            int rc = asl_wx_fetch(&cfg_copy, sim, &res);
+
+            pthread_mutex_lock(&g_asl.lock);
+            if (rc == 0) g_asl.wx_cache = res;
+            else {
+                snprintf(g_asl.wx_cache.error, sizeof(g_asl.wx_cache.error), "%.127s", res.error);
+                if (!g_asl.wx_cache.valid) g_asl.wx_cache.valid = 0;
+            }
+            pthread_mutex_unlock(&g_asl.lock);
+
+            char j[1536];
+            build_weather_json(&g_asl, j, sizeof(j));
+            send_http_json(cfd, 200, "OK", j);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/announce_time") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+            int inc_wx = 0;
+            (void)asl_jbool(body, "include_weather", &inc_wx);
+            if (inc_wx) {
+                pthread_mutex_lock(&g_asl.lock);
+                int need = (!g_asl.wx_cache.valid || (time(NULL) - g_asl.wx_cache.fetched_ts) > 600);
+                AllstarConfig cfg_copy = g_asl.cfg;
+                int sim = g_asl.fpga.sim_mode;
+                pthread_mutex_unlock(&g_asl.lock);
+                if (need) {
+                    AslWeatherData res;
+                    if (asl_wx_fetch(&cfg_copy, sim, &res) == 0) {
+                        pthread_mutex_lock(&g_asl.lock);
+                        g_asl.wx_cache = res;
+                        pthread_mutex_unlock(&g_asl.lock);
+                    }
+                }
+            }
+            char amsg[128] = "";
+            pthread_mutex_lock(&g_asl.lock);
+            asl_trigger_time_announce_locked(&g_asl, inc_wx, "Time (*81)", amsg, sizeof(amsg));
+            dtmf_log_push(&g_asl, "web", "*81", amsg);
+            snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "%.127s", amsg);
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "ANNOUNCE_TIME", amsg);
+            pthread_mutex_unlock(&g_asl.lock);
+            char e[192], resp[256];
+            allstar_json_esc(amsg, e, sizeof(e));
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"message\":\"%s\"}", e);
+            send_http_json(cfd, 200, "OK", resp);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/announce_weather") == 0) {
+        if (!asl_role_can_tx(req_role)) {
+            send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
+        } else {
+            pthread_mutex_lock(&g_asl.lock);
+            int need = (!g_asl.wx_cache.valid || (time(NULL) - g_asl.wx_cache.fetched_ts) > 600);
+            AllstarConfig cfg_copy = g_asl.cfg;
+            int sim = g_asl.fpga.sim_mode;
+            pthread_mutex_unlock(&g_asl.lock);
+            if (need) {
+                AslWeatherData res;
+                int rc = asl_wx_fetch(&cfg_copy, sim, &res);
+                pthread_mutex_lock(&g_asl.lock);
+                if (rc == 0) g_asl.wx_cache = res;
+                else snprintf(g_asl.wx_cache.error, sizeof(g_asl.wx_cache.error), "%.127s", res.error);
+                pthread_mutex_unlock(&g_asl.lock);
+            }
+            char amsg[128] = "";
+            pthread_mutex_lock(&g_asl.lock);
+            asl_trigger_weather_announce_locked(&g_asl, "Weather (*83)", amsg, sizeof(amsg));
+            dtmf_log_push(&g_asl, "web", "*83", amsg);
+            snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "%.127s", amsg);
+            asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "ANNOUNCE_WX", amsg);
+            pthread_mutex_unlock(&g_asl.lock);
+            char e[192], resp[256];
+            allstar_json_esc(amsg, e, sizeof(e));
+            snprintf(resp, sizeof(resp), "{\"ok\":true,\"message\":\"%s\"}", e);
+            send_http_json(cfd, 200, "OK", resp);
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/allstar/cw_id") == 0) {
         if (!asl_role_can_tx(req_role)) {
             send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Operator privileges required\"}");
@@ -1963,6 +3820,8 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         allstar_fpga_set_ptt(&g_asl.fpga, &g_asl.cfg, 1);
         g_asl.cw_fire_pending = 1;
         g_asl.cw_fire_due_ms  = now_ms + lead_ms;
+        g_asl.last_cw_id_ts   = time(NULL);
+        g_asl.cw_id_activity_seen = 0;
         snprintf(g_asl.cw_fire_text, sizeof(g_asl.cw_fire_text), "%.31s", g_asl.cfg.cw_id_text);
         g_asl.last_tx_audio_ms = now_ms;
         g_asl.tx_hold_until_ms = now_ms + lead_ms + 300U;
@@ -2193,7 +4052,13 @@ int main(int argc, char** argv) {
     memset(&g_asl, 0, sizeof(g_asl));
     pthread_mutex_init(&g_asl.lock, NULL);
     g_asl.parrot_buf = (int16_t*)calloc(ASL_PARROT_MAX_SMP, sizeof(int16_t));
-    g_asl.last_cw_id_ts = time(NULL);
+    g_asl.voice_buf  = (int16_t*)calloc(ASL_VOICE_MAX_SMP, sizeof(int16_t));
+    time_t boot_ts = time(NULL);
+    g_asl.last_cw_id_ts = 0; // Activity-only CW ID: silent while idle; IDs on first real keyup
+    g_asl.cw_id_activity_seen = 0;
+    g_asl.last_time_sched_key = -1;
+    g_asl.last_time_interval_ts = boot_ts;
+    g_asl.last_wx_interval_ts = boot_ts;
 
     allstar_config_load(&g_asl.cfg);
     allstar_audio_dsp_init(&g_asl.adsp);
@@ -2208,7 +4073,7 @@ int main(int argc, char** argv) {
     pthread_t dsp_tid;
     pthread_create(&dsp_tid, NULL, allstar_dsp_thread, &g_asl);
 
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int one = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
@@ -2229,7 +4094,7 @@ int main(int argc, char** argv) {
 
     int tfd = -1;
     if (tls_local_port > 0 && tls_local_port <= 65535) {
-        tfd = socket(AF_INET, SOCK_STREAM, 0);
+        tfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (tfd >= 0) {
             setsockopt(tfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             struct sockaddr_in taddr;
@@ -2292,5 +4157,6 @@ int main(int argc, char** argv) {
     allstar_net_close(&g_asl.net);
     allstar_fpga_close(&g_asl.fpga);
     free(g_asl.parrot_buf);
+    free(g_asl.voice_buf);
     return 0;
 }

@@ -52,6 +52,8 @@ enum {
     REG_CW_CTRL      = 0x58,
     REG_CW_CHAR      = 0x5C,
     REG_FIFO_CLR     = 0x60,
+    REG_RX_IF_INC    = 0x64,
+    REG_TX_IF_INC    = 0x68,
 };
 
 struct SimHarness {
@@ -261,8 +263,8 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     uint32_t magic = sim.axi_read(REG_MAGIC);
     uint32_t ver   = sim.axi_read(REG_VERSION);
-    printf("[1/9] MAGIC=0x%08X VER=0x%08X\n", magic, ver);
-    if (magic != 0x41534C46U || ver != 0x00010100U) {
+    printf("[1/10] MAGIC=0x%08X VER=0x%08X\n", magic, ver);
+    if (magic != 0x41534C46U || ver < 0x00010200U) {
         fprintf(stderr, "FAIL: unexpected MAGIC/VERSION\n");
         return 1;
     }
@@ -673,6 +675,42 @@ int main(int argc, char** argv) {
     }
     printf("      PASS: Low-IF +/-192 kHz eliminates Zero-IF DC & 67 Hz PL Bessel buzz (>40 dB improvement!).\n");
 
-    printf("=== ALL 9 ALLSTAR FULL-DSP FPGA VERILATOR TESTS PASSED! ===\n");
+    // ------------------------------------------------------------------------
+    // TEST 10: Programmable Signed Tunable Low-IF (-500 kHz .. +500 kHz)
+    //          Sweeps negative (-336 kHz), off-grid (+125 kHz), & high (+480 kHz)
+    // ------------------------------------------------------------------------
+    printf("[10/10] Programmable Tunable Low-IF (-336 kHz, +125 kHz, +480 kHz) QA:\n");
+    const double test_ifs_khz[] = {-336.0, 125.0, 480.0};
+    printf("      Loopback 1 kHz SINAD:");
+    for (double if_khz : test_ifs_khz) {
+        int32_t inc = (int32_t)std::llround((if_khz * 1000.0 / 1536000.0) * 4294967296.0);
+        sim.axi_write(REG_CTRL, 0U); sim.tick_iq(8);
+        sim.axi_write(REG_FIFO_CLR, 0x7U);
+        sim.axi_write(REG_RX_IF_INC, (uint32_t)inc);
+        sim.axi_write(REG_TX_IF_INC, (uint32_t)inc);
+        if (sim.axi_read(REG_RX_IF_INC) != (uint32_t)inc || sim.axi_read(REG_TX_IF_INC) != (uint32_t)inc) {
+            fprintf(stderr, "FAIL: IF_INC register readback mismatch for %.0f kHz\n", if_khz);
+            return 1;
+        }
+        sim.axi_write(REG_CTRL, (1U << 0) | (1U << 1) | (1U << 4) | (1U << 17) | (1U << 20));
+        std::vector<int16_t> rx_t;
+        for (int s = 0; s < 560; ++s) {
+            int16_t tone = (int16_t)std::lround(10000.0 * std::sin(2.0 * M_PI * 1000.0 * s / 8000.0));
+            sim.axi_write(REG_TX_AUDIO, (uint16_t)tone);
+            sim.tick_iq(192);
+            uint32_t v = sim.axi_read(REG_RX_AUDIO);
+            if (v & (1U << 16)) rx_t.push_back((int16_t)(v & 0xFFFFU));
+        }
+        double sn = measure_tone_sinad_db(rx_t, 1000.0);
+        printf(" %+.0fkHz=%.1fdB", if_khz, sn);
+        if (sn < 48.0) {
+            printf("\n");
+            fprintf(stderr, "FAIL: Tunable IF %+.0f kHz SINAD too low (%.1f dB < 48 dB)\n", if_khz, sn);
+            return 1;
+        }
+    }
+    printf("\n      PASS: Arbitrary positive, negative, and off-grid tunable Low-IF verified (>48 dB SINAD).\n");
+
+    printf("=== ALL 10 ALLSTAR FULL-DSP FPGA VERILATOR TESTS PASSED! ===\n");
     return 0;
 }

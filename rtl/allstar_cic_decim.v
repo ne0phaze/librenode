@@ -16,7 +16,8 @@ module allstar_cic_decim (
     input  wire        rst_n,
     input  wire        en,
     input  wire        bw_narrow,     // 0 = 25 kHz wide FM, 1 = 12.5 kHz narrow FM
-    input  wire        low_if_en,     // 1 = shift incoming +Fs/8 (+192 kHz) Low-IF down to 0 Hz!
+    input  wire        low_if_en,     // 1 = enable programmable signed 32-bit Low-IF down-conversion
+    input  wire signed [31:0] rx_if_inc, // Signed 32-bit NCO step @ 1.536 MSPS (0 -> +192 kHz Fs/8 default)
     input  wire signed [15:0] re_in,
     input  wire signed [15:0] im_in,
     input  wire        strobe_in,
@@ -33,36 +34,59 @@ module allstar_cic_decim (
     reg signed [31:0] comb_i1_d, comb_i2_d, comb_i3_d;
     reg signed [31:0] comb_q1_d, comb_q2_d, comb_q3_d;
 
-    // Decimation counter (0..31) & 8-state Low-IF (-Fs/8 = -192 kHz) NCO mixer
-    // Putting RX_LO at f_rx - 192 kHz moves AD9363A RX DC offset, BBDC/RFDC notch, and
-    // 1/f noise to -192 kHz = -4 * 48 kHz (an exact 3rd-order CIC infinite null!).
-    reg [4:0] dec_cnt;
-    reg [2:0] lif_ph;
+    // Decimation counter (0..31) & programmable 32-bit signed Low-IF NCO down-converter (-500..+500 kHz @ 1.536 MSPS)
+    // Putting RX_LO at f_rx - f_if moves AD9363A RX DC offset, BBDC/RFDC notch, and fractional-N
+    // spurs away from baseband (multiples of 48 kHz land in exact 3rd-order CIC infinite nulls!).
+    reg [4:0]         dec_cnt;
+    reg [31:0]        nco_ph;
+    reg signed [15:0] re_d1, im_d1;
+    reg signed [15:0] nco_cos_r, nco_sin_r;
+    reg               s0_valid;
+    reg               s0_bypass;
     reg signed [15:0] mix_i, mix_q;
     reg               mix_valid;
 
-    // Exact 0-DSP48 shift-add multiplication by 1/sqrt(2) ~= 23170/32768 (-97 dB image!)
-    function automatic signed [15:0] mul_inv_sqrt2;
-        input signed [16:0] v;
-        reg signed [31:0] ext;
-        /* verilator lint_off UNUSEDSIGNAL */
-        reg signed [31:0] prod;
-        /* verilator lint_on UNUSEDSIGNAL */
-        reg signed [16:0] scaled;
+    wire signed [31:0] eff_if_inc = !low_if_en ? 32'sd0 :
+                                    ((rx_if_inc == 32'sd0) ? 32'sh2000_0000 : rx_if_inc);
+
+    // Compact 64-entry quarter-wave sine LUT -> 256-entry + 8-bit linear interpolation (-82 dB SFDR!)
+    function [14:0] qsin_lut;
+        input [5:0] idx;
         begin
-            ext    = {{15{v[16]}}, v};
-            prod   = (ext <<< 14) + (ext <<< 12) + (ext <<< 11) + (ext <<< 9) + (ext <<< 7) + (ext <<< 1);
-            scaled = prod[31:15];
-            if (scaled > 17'sd32767)       mul_inv_sqrt2 = 16'sd32767;
-            else if (scaled < -17'sd32768) mul_inv_sqrt2 = -16'sd32768;
-            else                           mul_inv_sqrt2 = scaled[15:0];
+            case (idx)
+                6'd0:  qsin_lut = 15'd0;     6'd1:  qsin_lut = 15'd804;   6'd2:  qsin_lut = 15'd1608;  6'd3:  qsin_lut = 15'd2410;
+                6'd4:  qsin_lut = 15'd3212;  6'd5:  qsin_lut = 15'd4011;  6'd6:  qsin_lut = 15'd4808;  6'd7:  qsin_lut = 15'd5602;
+                6'd8:  qsin_lut = 15'd6393;  6'd9:  qsin_lut = 15'd7179;  6'd10: qsin_lut = 15'd7962;  6'd11: qsin_lut = 15'd8739;
+                6'd12: qsin_lut = 15'd9512;  6'd13: qsin_lut = 15'd10278; 6'd14: qsin_lut = 15'd11039; 6'd15: qsin_lut = 15'd11793;
+                6'd16: qsin_lut = 15'd12539; 6'd17: qsin_lut = 15'd13279; 6'd18: qsin_lut = 15'd14010; 6'd19: qsin_lut = 15'd14732;
+                6'd20: qsin_lut = 15'd15446; 6'd21: qsin_lut = 15'd16151; 6'd22: qsin_lut = 15'd16846; 6'd23: qsin_lut = 15'd17530;
+                6'd24: qsin_lut = 15'd18204; 6'd25: qsin_lut = 15'd18868; 6'd26: qsin_lut = 15'd19519; 6'd27: qsin_lut = 15'd20159;
+                6'd28: qsin_lut = 15'd20787; 6'd29: qsin_lut = 15'd21403; 6'd30: qsin_lut = 15'd22005; 6'd31: qsin_lut = 15'd22594;
+                6'd32: qsin_lut = 15'd23170; 6'd33: qsin_lut = 15'd23731; 6'd34: qsin_lut = 15'd24279; 6'd35: qsin_lut = 15'd24811;
+                6'd36: qsin_lut = 15'd25329; 6'd37: qsin_lut = 15'd25832; 6'd38: qsin_lut = 15'd26319; 6'd39: qsin_lut = 15'd26790;
+                6'd40: qsin_lut = 15'd27245; 6'd41: qsin_lut = 15'd27683; 6'd42: qsin_lut = 15'd28105; 6'd43: qsin_lut = 15'd28510;
+                6'd44: qsin_lut = 15'd28898; 6'd45: qsin_lut = 15'd29268; 6'd46: qsin_lut = 15'd29621; 6'd47: qsin_lut = 15'd29956;
+                6'd48: qsin_lut = 15'd30273; 6'd49: qsin_lut = 15'd30571; 6'd50: qsin_lut = 15'd30852; 6'd51: qsin_lut = 15'd31113;
+                6'd52: qsin_lut = 15'd31356; 6'd53: qsin_lut = 15'd31580; 6'd54: qsin_lut = 15'd31785; 6'd55: qsin_lut = 15'd31971;
+                6'd56: qsin_lut = 15'd32137; 6'd57: qsin_lut = 15'd32285; 6'd58: qsin_lut = 15'd32412; 6'd59: qsin_lut = 15'd32521;
+                6'd60: qsin_lut = 15'd32609; 6'd61: qsin_lut = 15'd32678; 6'd62: qsin_lut = 15'd32728; 6'd63: qsin_lut = 15'd32757;
+            endcase
         end
     endfunction
 
-    wire signed [16:0] rq_sum  = {re_in[15], re_in} + {im_in[15], im_in};
-    wire signed [16:0] rq_diff = {re_in[15], re_in} - {im_in[15], im_in};
-    wire signed [15:0] sum_s2  = mul_inv_sqrt2(rq_sum);
-    wire signed [15:0] diff_s2 = mul_inv_sqrt2(rq_diff);
+    function automatic signed [15:0] sin256;
+        input [7:0] ph;
+        reg [14:0] mag;
+        begin
+            case (ph[7:6])
+                2'b00: mag = qsin_lut(ph[5:0]);
+                2'b01: mag = (ph[5:0] == 6'd0) ? 15'd32767 : qsin_lut(6'd63 - ph[5:0] + 6'd1);
+                2'b10: mag = qsin_lut(ph[5:0]);
+                2'b11: mag = (ph[5:0] == 6'd0) ? 15'd32767 : qsin_lut(6'd63 - ph[5:0] + 6'd1);
+            endcase
+            sin256 = ph[7] ? -$signed({1'b0, mag}) : $signed({1'b0, mag});
+        end
+    endfunction
 
     // 2-pole IIR channel LPF state (Q15 + guard bits)
     reg signed [23:0] lpf_i1, lpf_i2;
@@ -136,7 +160,13 @@ module allstar_cic_decim (
             lpf_q1    <= 24'sd0;
             lpf_q2    <= 24'sd0;
             dec_cnt   <= 5'd0;
-            lif_ph    <= 3'd0;
+            nco_ph    <= 32'd0;
+            re_d1     <= 16'sd0;
+            im_d1     <= 16'sd0;
+            nco_cos_r <= 16'sd32767;
+            nco_sin_r <= 16'sd0;
+            s0_valid  <= 1'b0;
+            s0_bypass <= 1'b1;
             mix_i     <= 16'sd0;
             mix_q     <= 16'sd0;
             mix_valid <= 1'b0;
@@ -145,26 +175,63 @@ module allstar_cic_decim (
             valid_out <= 1'b0;
         end else begin
             valid_out <= 1'b0;
-            mix_valid <= strobe_in;
+            s0_valid  <= strobe_in;
+            mix_valid <= s0_valid;
 
-            // Stage 0: Optional -Fs/8 (-192 kHz) Low-IF down-conversion mixer (registered)
-            if (strobe_in) begin
+            // Stage 0: Programmable 32-bit signed NCO LUT + linear interpolation (registered)
+            if (strobe_in) begin : rx_nco_s0
+                reg [7:0]         s_idx, c_idx, frac;
+                reg signed [15:0] s0, s1, c0, c1;
+                reg signed [16:0] ds, dc;
+                /* verilator lint_off UNUSEDSIGNAL */
+                reg signed [25:0] s_interp, c_interp;
+                /* verilator lint_on UNUSEDSIGNAL */
+
+                re_d1     <= re_in;
+                im_d1     <= im_in;
+                s0_bypass <= !low_if_en;
                 if (!low_if_en) begin
-                    mix_i  <= re_in;
-                    mix_q  <= im_in;
-                    lif_ph <= 3'd0;
+                    nco_ph    <= 32'd0;
+                    nco_cos_r <= 16'sd32767;
+                    nco_sin_r <= 16'sd0;
                 end else begin
-                    case (lif_ph)
-                        3'd0: begin mix_i <=  re_in;   mix_q <=  im_in;   end
-                        3'd1: begin mix_i <=  sum_s2;  mix_q <= -diff_s2; end
-                        3'd2: begin mix_i <=  im_in;   mix_q <= -re_in;   end
-                        3'd3: begin mix_i <= -diff_s2; mix_q <= -sum_s2;  end
-                        3'd4: begin mix_i <= -re_in;   mix_q <= -im_in;   end
-                        3'd5: begin mix_i <= -sum_s2;  mix_q <=  diff_s2; end
-                        3'd6: begin mix_i <= -im_in;   mix_q <=  re_in;   end
-                        3'd7: begin mix_i <=  diff_s2; mix_q <=  sum_s2;  end
-                    endcase
-                    lif_ph <= lif_ph + 3'd1;
+                    s_idx = nco_ph[31:24];
+                    c_idx = s_idx + 8'd64;
+                    frac  = nco_ph[23:16];
+
+                    s0 = sin256(s_idx);
+                    s1 = sin256(s_idx + 8'd1);
+                    c0 = sin256(c_idx);
+                    c1 = sin256(c_idx + 8'd1);
+
+                    ds = {s1[15], s1} - {s0[15], s0};
+                    dc = {c1[15], c1} - {c0[15], c0};
+
+                    s_interp = {{10{s0[15]}}, s0} + (({{9{ds[16]}}, ds} * $signed({18'd0, frac})) >>> 8);
+                    c_interp = {{10{c0[15]}}, c0} + (({{9{dc[16]}}, dc} * $signed({18'd0, frac})) >>> 8);
+
+                    nco_sin_r <= s_interp[15:0];
+                    nco_cos_r <= c_interp[15:0];
+                    nco_ph    <= nco_ph + eff_if_inc;
+                end
+            end
+
+            // Stage 1: Complex down-conversion mixer: (re + j*im) * (cos - j*sin)
+            if (s0_valid) begin : rx_nco_s1
+                /* verilator lint_off UNUSEDSIGNAL */
+                reg signed [32:0] mi_full, mq_full;
+                /* verilator lint_on UNUSEDSIGNAL */
+                reg signed [17:0] mi_sc, mq_sc;
+                if (s0_bypass) begin
+                    mix_i <= re_d1;
+                    mix_q <= im_d1;
+                end else begin
+                    mi_full = ($signed(re_d1) * $signed(nco_cos_r)) + ($signed(im_d1) * $signed(nco_sin_r));
+                    mq_full = ($signed(im_d1) * $signed(nco_cos_r)) - ($signed(re_d1) * $signed(nco_sin_r));
+                    mi_sc   = mi_full[32:15];
+                    mq_sc   = mq_full[32:15];
+                    mix_i   <= (mi_sc > 18'sd32767) ? 16'sd32767 : ((mi_sc < -18'sd32768) ? -16'sd32768 : mi_sc[15:0]);
+                    mix_q   <= (mq_sc > 18'sd32767) ? 16'sd32767 : ((mq_sc < -18'sd32768) ? -16'sd32768 : mq_sc[15:0]);
                 end
             end
 
