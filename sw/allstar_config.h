@@ -574,12 +574,14 @@ static int allstar_config_save(const AllstarConfig* c) {
     allstar_json_esc(c->allstar_reg_server, e6, sizeof(e6));
     allstar_json_esc(c->echolink_callsign, e7, sizeof(e7));
 
-    char e8[128], e9[128], e10[128], e11[64], e12[192];
+    char e8[128], e9[128], e10[128], e11[64], e12[192], e13[64], e14[256];
     allstar_json_esc(c->echolink_node, e8, sizeof(e8));
     allstar_json_esc(c->echolink_server, e9, sizeof(e9));
     allstar_json_esc(c->echolink_location, e10, sizeof(e10));
     allstar_json_esc(c->echolink_mode, e11, sizeof(e11));
     allstar_json_esc(c->echolink_proxy_host, e12, sizeof(e12));
+    allstar_json_esc(c->wx_station, e13, sizeof(e13));
+    allstar_json_esc(c->wx_custom_url, e14, sizeof(e14));
 
     fprintf(f,
         "{\n"
@@ -716,7 +718,7 @@ static int allstar_config_save(const AllstarConfig* c) {
         c->wx_with_time_en ? "true" : "false",
         c->wx_announce_interval_min,
         c->wx_source[0] ? c->wx_source : "nws_metar",
-        c->wx_station, c->wx_lat, c->wx_lon, c->wx_custom_url,
+        e13, c->wx_lat, c->wx_lon, e14,
         c->wx_metric ? "true" : "false", pin_enc);
 
     // Macros array

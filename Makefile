@@ -85,12 +85,26 @@ verify-http: sim/librenode_daemon web/index.html
 	curl -sf -X POST -H 'Content-Type: application/json' \
 		-d '{"enabled":true,"username":"admin","new_password":"StrongPass9!"}' \
 		http://127.0.0.1:18089/api/auth/config | grep -q '"enabled":true'; \
-	test "$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18089/api/allstar/status)" = "401"; \
+	for ep in /api/allstar/status /api/allstar/config /api/allstar/weather /api/allstar/wifi /api/admin/network /api/admin/https /api/admin/ntp /api/admin/access_log /api/auth/users; do \
+		test "$$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18089$$ep")" = "401"; \
+	done; \
+	for ep in /api/allstar/config /api/allstar/connect /api/allstar/disconnect /api/allstar/dtmf /api/allstar/cw_id /api/allstar/test_carrier /api/allstar/announce_ip /api/allstar/announce_time /api/allstar/announce_weather /api/allstar/wifi /api/admin/network /api/admin/https /api/admin/ntp; do \
+		test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:18089$$ep")" = "401"; \
+	done; \
+	curl -sD - -o /dev/null http://127.0.0.1:18089/ | grep -qi 'Content-Security-Policy:'; \
+	curl -sD - -o /dev/null http://127.0.0.1:18089/ | grep -qi 'X-Frame-Options: DENY'; \
 	LOGIN_HDR="$$TMPD/login.hdr"; \
 	TOK=$$(curl -sf -D "$$LOGIN_HDR" -X POST -H 'Content-Type: application/json' \
 		-d '{"username":"admin","password":"StrongPass9!"}' \
 		http://127.0.0.1:18091/api/auth/login | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])'); \
 	grep -qi 'Set-Cookie: librenode_auth=.*HttpOnly.*Secure' "$$LOGIN_HDR"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18091/api/allstar/status?token=$$TOK")" = "401"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d '{"wx_custom_url":"http://127.0.0.1:8091/api/allstar/status"}' http://127.0.0.1:18091/api/allstar/config)" = "400"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d '{"wx_custom_url":"file:///etc/passwd"}' http://127.0.0.1:18091/api/allstar/config)" = "400"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d '{"allstar_reg_server":"bad;id"}' http://127.0.0.1:18091/api/allstar/config)" = "400"; \
+	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
+		-d '{"echolink_location":"<script>alert(1)</script>Home","cw_id_text":"de n0call;rm"}' \
+		http://127.0.0.1:18091/api/allstar/config | grep -q '"echolink_location":"scriptalert(1)/scriptHome"'; \
 	curl -sf -H "Authorization: Bearer $$TOK" http://127.0.0.1:18091/api/allstar/status | grep -q '"ok":true'; \
 	curl -sf -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' \
 		-d '{"rx_if_khz":-288,"tx_if_khz":384,"if_split_en":true,"announce_ip_on_dhcp":false}' \

@@ -100,7 +100,7 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         setRegUser(""); setRegCall(""); setRegNote(""); setRegPw(""); setRegPw2("");
       }
     } catch (ex) {
-      setErr("Request failed: " + ex.message);
+      setErr("Registration request failed — check network connection.");
     } finally {
       setBusy(false);
     }
@@ -125,14 +125,14 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         {tab === "signin" ? (
           <form onSubmit={submitLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <Field label="Username">
-              <input type="text" className="inp" value={user} onChange={(e) => setUser(e.target.value)} placeholder="Enter username" autoComplete="username" required />
+              <input type="text" className="inp" maxLength={24} value={user} onChange={(e) => setUser(e.target.value.replace(/[^A-Za-z0-9_.-]/g, ""))} placeholder="Enter username" autoComplete="username" required />
             </Field>
             <Field label="Password">
-              <input type="password" className="inp" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="••••••••" autoComplete="current-password" required />
+              <input type="password" className="inp" maxLength={128} value={pass} onChange={(e) => setPass(e.target.value)} placeholder="••••••••" autoComplete="current-password" required />
             </Field>
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", color: "var(--dim)", cursor: "pointer" }}>
               <input type="checkbox" checked={rem} onChange={(e) => setRem(e.target.checked)} />
-              Remember this browser (7 days)
+              <span>Remember this browser (7 days)</span>
             </label>
             <button type="submit" className="btn primary" disabled={busy} style={{ width: "100%", justifyContent: "center", padding: "10px 14px" }}>
               {busy ? "Signing in..." : "Sign In"}
@@ -141,19 +141,19 @@ function LoginGate({ allowRegister = true, onLoggedIn }) {
         ) : (
           <form onSubmit={submitReg} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <Field label="Username (3–24 chars)">
-              <input type="text" className="inp" value={regUser} onChange={(e) => setRegUser(e.target.value)} placeholder="e.g. n0call" autoComplete="username" required />
+              <input type="text" className="inp" maxLength={24} value={regUser} onChange={(e) => setRegUser(e.target.value.replace(/[^A-Za-z0-9_.-]/g, ""))} placeholder="e.g. n0call" autoComplete="username" required />
             </Field>
             <Field label="Callsign (required)">
-              <input type="text" className="inp mono" value={regCall} onChange={(e) => setRegCall(e.target.value.toUpperCase())} placeholder="e.g. N0CALL" required />
+              <input type="text" className="inp mono" maxLength={12} value={regCall} onChange={(e) => setRegCall(e.target.value.toUpperCase().replace(/[^A-Z0-9/-]/g, ""))} placeholder="e.g. N0CALL" required />
             </Field>
             <Field label="Operator Name / Note">
-              <input type="text" className="inp" value={regNote} onChange={(e) => setRegNote(e.target.value)} placeholder="Name or club" />
+              <input type="text" className="inp" maxLength={64} value={regNote} onChange={(e) => setRegNote(e.target.value.replace(/[<>"'`\\$|;]/g, ""))} placeholder="Name or club" />
             </Field>
             <Field label="Password" hint="8+ chars with uppercase, lowercase, and a number">
-              <input type="password" className="inp" value={regPw} onChange={(e) => setRegPw(e.target.value)} autoComplete="new-password" required />
+              <input type="password" className="inp" maxLength={128} value={regPw} onChange={(e) => setRegPw(e.target.value)} autoComplete="new-password" required />
             </Field>
             <Field label="Confirm Password">
-              <input type="password" className="inp" value={regPw2} onChange={(e) => setRegPw2(e.target.value)} autoComplete="new-password" required />
+              <input type="password" className="inp" maxLength={128} value={regPw2} onChange={(e) => setRegPw2(e.target.value)} autoComplete="new-password" required />
             </Field>
             <button type="submit" className="btn primary" disabled={busy} style={{ width: "100%", justifyContent: "center" }}>
               {busy ? "Submitting..." : "Submit Access Request"}
@@ -368,10 +368,10 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
           {showCustomCert && (
             <div style={{ display: "grid", gap: 10, marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
               <Field label="Certificate PEM (-----BEGIN CERTIFICATE-----)">
-                <textarea className="inp mono" rows={4} value={certPem} onChange={(e) => setCertPem(e.target.value)} placeholder="-----BEGIN CERTIFICATE-----" />
+                <textarea className="inp mono" rows={4} maxLength={16000} value={certPem} onChange={(e) => setCertPem(e.target.value)} placeholder="-----BEGIN CERTIFICATE-----" />
               </Field>
               <Field label="Private Key PEM (-----BEGIN PRIVATE KEY-----)">
-                <textarea className="inp mono" rows={4} value={keyPem} onChange={(e) => setKeyPem(e.target.value)} placeholder="-----BEGIN PRIVATE KEY-----" />
+                <textarea className="inp mono" rows={4} maxLength={16000} value={keyPem} onChange={(e) => setKeyPem(e.target.value)} placeholder="-----BEGIN PRIVATE KEY-----" />
               </Field>
               <button type="button" className="btn primary sm" disabled={busy || !certPem.trim() || !keyPem.trim()} onClick={() => updateHttps({ cert_pem: certPem, key_pem: keyPem }, "Installed custom PEM certificate & reloaded HTTPS.")}>
                 Install Custom Certificate
@@ -389,18 +389,18 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
         >
           <div className="form-grid" style={{ marginBottom: 12 }}>
             <Field label="Admin Username">
-              <input type="text" className="inp" value={newUser} onChange={(e) => setNewUser(e.target.value)} />
+              <input type="text" className="inp" maxLength={24} value={newUser} onChange={(e) => setNewUser(e.target.value.replace(/[^A-Za-z0-9_.-]/g, ""))} />
             </Field>
             {auth.enabled && (
               <Field label="Current Admin Password">
-                <input type="password" className="inp" value={curPw} onChange={(e) => setCurPw(e.target.value)} autoComplete="current-password" />
+                <input type="password" className="inp" maxLength={128} value={curPw} onChange={(e) => setCurPw(e.target.value)} autoComplete="current-password" />
               </Field>
             )}
             <Field label="New Admin Password" hint="8+ chars, upper + lower + digit">
-              <input type="password" className="inp" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
+              <input type="password" className="inp" maxLength={128} value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
             </Field>
             <Field label="Confirm Password">
-              <input type="password" className="inp" value={confPw} onChange={(e) => setConfPw(e.target.value)} autoComplete="new-password" />
+              <input type="password" className="inp" maxLength={128} value={confPw} onChange={(e) => setConfPw(e.target.value)} autoComplete="new-password" />
             </Field>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -434,8 +434,9 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
             <textarea
               className="inp mono"
               rows={3}
+              maxLength={1200}
               value={ntpText}
-              onChange={(e) => setNtpText(e.target.value)}
+              onChange={(e) => setNtpText(e.target.value.replace(/[^A-Za-z0-9.:,\s-]/g, ""))}
               placeholder={"pool.ntp.org\ntime.cloudflare.com"}
               disabled={busy}
             />
@@ -539,7 +540,7 @@ function SecurityPage({ auth, isAdmin, onAuthChanged }) {
           }
         >
           <div style={{ marginBottom: 10 }}>
-            <input type="text" className="inp" placeholder="Filter events (e.g. LOGIN, LINK, DTMF, HTTPS, RF_CONFIG, RATE_LIMITED)..." value={logFilter} onChange={(e) => setLogFilter(e.target.value)} />
+            <input type="text" className="inp" maxLength={64} placeholder="Filter events (e.g. LOGIN, LINK, DTMF, HTTPS, RF_CONFIG, RATE_LIMITED)..." value={logFilter} onChange={(e) => setLogFilter(e.target.value.replace(/[<>"'`\\]/g, ""))} />
           </div>
           <div className="asl-table-wrap" style={{ maxHeight: 340, overflowY: "auto" }}>
             <table className="tbl">

@@ -2305,7 +2305,8 @@ static int apply_wifi_config(const char* ssid, const char* psk, char* err, size_
         return -1;
     }
     for (const char* p = ssid; *p; ++p) {
-        if (*p == '"' || *p == '\\' || *p == '\n' || *p == '\r' || *p == '`' || *p == '$') {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\' || c == '`' || c == '$' || c == ';' || c == '{' || c == '}') {
             snprintf(err, err_sz, "SSID contains disallowed characters");
             return -1;
         }
@@ -2316,7 +2317,8 @@ static int apply_wifi_config(const char* ssid, const char* psk, char* err, size_
             return -1;
         }
         for (const char* p = psk; *p; ++p) {
-            if (*p == '"' || *p == '\\' || *p == '\n' || *p == '\r') {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20 || c > 0x7E || c == '"' || c == '\\' || c == '`' || c == '$' || c == ';' || c == '{' || c == '}') {
                 snprintf(err, err_sz, "Passphrase contains disallowed characters");
                 return -1;
             }
@@ -2587,6 +2589,79 @@ static void write_all_fd(int fd, const void* buf, size_t len) {
     }
 }
 
+// Strict server-side input sanitizers & validators (zero XSS / command / JSON injection)
+static void asl_san_digits(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        if (isdigit((unsigned char)s[i])) s[o++] = s[i];
+    }
+    s[o] = '\0';
+}
+
+static void asl_san_callsign(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalnum(c) || c == '-' || c == '/') s[o++] = (char)toupper(c);
+    }
+    s[o] = '\0';
+}
+
+static void asl_san_cw(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalnum(c) || c == ' ' || c == '/' || c == '-' || c == '.') s[o++] = (char)toupper(c);
+    }
+    s[o] = '\0';
+}
+
+static void asl_san_dtmf(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        char c = (char)toupper((unsigned char)s[i]);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'D') || c == '*' || c == '#') s[o++] = c;
+    }
+    s[o] = '\0';
+}
+
+static void asl_san_label(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c > 0x7E) continue;
+        if (c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == '\\' || c == ';' || c == '|' || c == '$') continue;
+        s[o++] = (char)c;
+    }
+    s[o] = '\0';
+}
+
+static void asl_san_wx_station(char* s, size_t max_len) {
+    if (!s) return;
+    size_t o = 0;
+    for (size_t i = 0; s[i] && o < max_len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalnum(c) || c == ' ' || c == ',' || c == '.' || c == '-' || c == '_' || c == '+') s[o++] = (char)c;
+    }
+    s[o] = '\0';
+}
+
+static int asl_pem_is_safe(const char* pem, const char* begin_marker, const char* end_marker) {
+    if (!pem || !pem[0]) return 0;
+    if (!strstr(pem, begin_marker) || !strstr(pem, end_marker)) return 0;
+    for (const char* p = pem; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\n' || c == '\r' || c == '\t') continue;
+        if (c < 0x20 || c > 0x7E) return 0;
+    }
+    return 1;
+}
+
 static void send_http_json_cookie(int fd, int code, const char* st, const char* json, const char* extra_hdr) {
     char hdr[1024];
     size_t blen = strlen(json);
@@ -2594,8 +2669,9 @@ static void send_http_json_cookie(int fd, int code, const char* st, const char* 
                       "HTTP/1.1 %d %s\r\n"
                       "Content-Type: application/json\r\n"
                       "X-Content-Type-Options: nosniff\r\n"
-                      "X-Frame-Options: SAMEORIGIN\r\n"
-                      "Referrer-Policy: same-origin\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
                       "Cache-Control: no-store\r\n"
                       "%s"
                       "Content-Length: %zu\r\n"
@@ -2657,11 +2733,14 @@ static void send_http_html_file(int fd, const char* fpath) {
     }
     size_t got = fread(buf, 1, (size_t)fsz, f);
     fclose(f);
-    char hdr[320];
+    char hdr[768];
     int hl = snprintf(hdr, sizeof(hdr),
                       "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                      "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n"
-                      "Referrer-Policy: same-origin\r\n"
+                      "X-Content-Type-Options: nosniff\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+                      "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'\r\n"
                       "Cache-Control: no-cache\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                       got);
     if (hl > 0) write_all_fd(fd, hdr, (size_t)hl);
@@ -2678,10 +2757,13 @@ static void asl_extract_host_hdr(const char* req, char* out, size_t sz) {
     while (*h == ' ' || *h == '\t') h++;
     size_t i = 0;
     while (h[i] && h[i] != '\r' && h[i] != '\n' && h[i] != ':' && h[i] != '/' && i + 1 < sz) {
-        out[i] = h[i];
+        unsigned char c = (unsigned char)h[i];
+        if (!isalnum(c) && c != '.' && c != '-') { out[0] = '\0'; return; }
+        out[i] = (char)c;
         i++;
     }
     out[i] = '\0';
+    if (i > 0 && (out[0] == '-' || out[0] == '.')) out[0] = '\0';
 }
 
 // Decode a JSON string that may contain \n escapes (for PEM cert/key uploads)
@@ -2772,8 +2854,9 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         }
     }
 
-    // Block cross-site CSRF on all state-changing requests
-    if (strcmp(method, "POST") == 0 && !asl_origin_allowed(req)) {
+    // Block cross-site CSRF on ALL state-changing HTTP methods (POST/PUT/DELETE/PATCH)
+    if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0 &&
+        strcmp(method, "OPTIONS") != 0 && !asl_origin_allowed(req)) {
         asl_access_log(client_ip, "", "none", "CSRF_BLOCKED", path);
         send_http_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"Cross-origin request rejected\"}");
         free(req); close(cfd); return;
@@ -2851,6 +2934,10 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
                     snprintf(matched_user, sizeof(matched_user), "%s", ac_cur.username);
                     snprintf(matched_role, sizeof(matched_role), "admin");
                 }
+            } else {
+                // Constant-time dummy KDF work so unknown/inactive usernames cannot be enumerated by timing
+                char dummy_calc[65];
+                asl_auth_hash_pw("0123456789abcdef0123456789abcdef", p_in, dummy_calc);
             }
             if (!ok_pw) {
                 asl_rl_record_fail(&g_login_rl, client_ip, 5, 30);
@@ -2941,8 +3028,11 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             asl_auth_session_revoke(tok);
         }
         if (req_user[0]) asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "LOGOUT", "User signed out");
-        send_http_json_cookie(cfd, 200, "OK", "{\"ok\":true}",
-                              "Set-Cookie: librenode_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n");
+        char clr_cookie[160];
+        snprintf(clr_cookie, sizeof(clr_cookie),
+                 "Set-Cookie: librenode_auth=; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=0\r\n",
+                 is_https ? "; Secure" : "");
+        send_http_json_cookie(cfd, 200, "OK", "{\"ok\":true}", clr_cookie);
     } else if (!req_authed) {
         if (remote_locked) {
             asl_access_log(client_ip, "", "none", "REMOTE_LOCKED", path);
@@ -3177,7 +3267,9 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
             char err_msg[160] = "";
 
             if (has_cert || has_key) {
-                if (!has_cert || !has_key || !strstr(cert_pem, "-----BEGIN CERTIFICATE-----") || !strstr(key_pem, "-----BEGIN ")) {
+                if (!has_cert || !has_key ||
+                    !asl_pem_is_safe(cert_pem, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----") ||
+                    !asl_pem_is_safe(key_pem, "-----BEGIN ", "-----END ")) {
                     snprintf(err_msg, sizeof(err_msg), "Both valid PEM certificate and PEM private key are required");
                 } else if (asl_atomic_write_file(asl_https_cert_path(), 0644, cert_pem, strlen(cert_pem)) != 0 ||
                            asl_atomic_write_file(asl_https_key_path(), 0600, key_pem, strlen(key_pem)) != 0) {
@@ -3609,7 +3701,48 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         allstar_parse_presets_arr(body, &next);
         allstar_parse_favorites_arr(body, &next);
 
-        if (!allstar_freq_is_valid_rx(next.rx_freq_mhz) || !allstar_freq_is_valid_rx(next.tx_freq_mhz)) {
+        // Enforce strict allowlists & character boundaries on ALL text fields
+        if (strcmp(next.rx_gain_mode, "slow_attack") != 0 && strcmp(next.rx_gain_mode, "manual") != 0) {
+            snprintf(next.rx_gain_mode, sizeof(next.rx_gain_mode), "slow_attack");
+        }
+        if (strcmp(next.sql_mode, "carrier") != 0 && strcmp(next.sql_mode, "ctcss") != 0 &&
+            strcmp(next.sql_mode, "dcs") != 0 && strcmp(next.sql_mode, "open") != 0) {
+            snprintf(next.sql_mode, sizeof(next.sql_mode), "carrier");
+        }
+        asl_san_cw(next.cw_id_text, sizeof(next.cw_id_text) - 1);
+        asl_san_digits(next.allstar_node, sizeof(next.allstar_node) - 1);
+        asl_san_callsign(next.allstar_callsign, sizeof(next.allstar_callsign) - 1);
+        asl_san_callsign(next.echolink_callsign, sizeof(next.echolink_callsign) - 1);
+        asl_san_digits(next.echolink_node, sizeof(next.echolink_node) - 1);
+        asl_san_label(next.echolink_location, sizeof(next.echolink_location) - 1);
+        asl_san_wx_station(next.wx_station, sizeof(next.wx_station) - 1);
+        asl_san_dtmf(next.dtmf_pin, sizeof(next.dtmf_pin) - 1);
+        for (int i = 0; i < next.macro_cnt && i < ALLSTAR_MAX_MACROS; ++i) {
+            asl_san_dtmf(next.macros[i].code, sizeof(next.macros[i].code) - 1);
+            asl_san_label(next.macros[i].label, sizeof(next.macros[i].label) - 1);
+            asl_san_label(next.macros[i].target, sizeof(next.macros[i].target) - 1);
+        }
+        for (int i = 0; i < next.preset_cnt && i < ALLSTAR_MAX_PRESETS; ++i) {
+            asl_san_label(next.presets[i].label, sizeof(next.presets[i].label) - 1);
+        }
+        for (int i = 0; i < next.fav_cnt && i < ALLSTAR_MAX_FAVORITES; ++i) {
+            asl_san_label(next.favorites[i].label, sizeof(next.favorites[i].label) - 1);
+            asl_san_callsign(next.favorites[i].node, sizeof(next.favorites[i].node) - 1);
+        }
+
+        if (next.allstar_reg_server[0] && !asl_ntp_valid_host(next.allstar_reg_server)) {
+            pthread_mutex_unlock(&g_asl.lock);
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid AllStar registration server hostname\"}");
+        } else if (next.echolink_server[0] && !asl_ntp_valid_host(next.echolink_server)) {
+            pthread_mutex_unlock(&g_asl.lock);
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid EchoLink directory server hostname\"}");
+        } else if (next.echolink_proxy_host[0] && !asl_ntp_valid_host(next.echolink_proxy_host)) {
+            pthread_mutex_unlock(&g_asl.lock);
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid EchoLink proxy hostname\"}");
+        } else if (next.wx_custom_url[0] && !asl_wx_url_is_safe(next.wx_custom_url)) {
+            pthread_mutex_unlock(&g_asl.lock);
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Custom weather URL must be a safe public http:// or https:// URL\"}");
+        } else if (!allstar_freq_is_valid_rx(next.rx_freq_mhz) || !allstar_freq_is_valid_rx(next.tx_freq_mhz)) {
             pthread_mutex_unlock(&g_asl.lock);
             send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"Frequency must be within 70–6000 MHz\"}");
         } else if (!next.bench_allow_oob && !allstar_freq_is_amateur_tx(next.tx_freq_mhz)) {
@@ -3656,6 +3789,9 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         (void)asl_jstr(body, "mode", mode, sizeof(mode));
         (void)asl_jstr(body, "label", label, sizeof(label));
         PeerNetwork pn = (strcmp(network, "echolink") == 0) ? PEER_NET_ECHOLINK : PEER_NET_ALLSTAR;
+        if (pn == PEER_NET_ALLSTAR) asl_san_digits(node, sizeof(node) - 1);
+        else                        asl_san_callsign(node, sizeof(node) - 1);
+        asl_san_label(label, sizeof(label) - 1);
         int mon = (strcmp(mode, "monitor") == 0) ? 1 : 0;
         char err[128] = "";
         pthread_mutex_lock(&g_asl.lock);
@@ -3682,6 +3818,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         } else {
         char node[32] = "all";
         (void)asl_jstr(body, "node", node, sizeof(node));
+        if (strcmp(node, "all") != 0) asl_san_callsign(node, sizeof(node) - 1);
         pthread_mutex_lock(&g_asl.lock);
         int rem = allstar_net_disconnect(&g_asl.net, node);
         snprintf(g_asl.status_msg, sizeof(g_asl.status_msg), "Disconnected %d link(s)", rem);
@@ -3696,6 +3833,7 @@ static void handle_http_client(int cfd, const char* peer_ip, int forced_https) {
         } else {
         char digits[32] = "";
         (void)asl_jstr(body, "digits", digits, sizeof(digits));
+        asl_san_dtmf(digits, sizeof(digits) - 1);
         pthread_mutex_lock(&g_asl.lock);
         allstar_exec_dtmf_locked(&g_asl, "web", digits);
         asl_access_log(client_ip, req_user, asl_role_to_str(req_role), "DTMF", digits);

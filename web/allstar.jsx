@@ -539,6 +539,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               <input
                 type="text"
                 className="inp mono"
+                maxLength={24}
                 style={{ flex: 1, minWidth: 130 }}
                 placeholder={dialNet === "echolink" ? "Node # or Callsign" : "AllStar Node #"}
                 value={dialNode}
@@ -643,6 +644,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
                 <input
                   type="text"
                   className="inp mono"
+                  maxLength={24}
                   style={{ fontSize: "1rem", letterSpacing: 2 }}
                   placeholder="*3<node>"
                   value={dtmfInput}
@@ -1263,8 +1265,8 @@ function AllstarRfPage({ isAdmin }) {
             <Field label="TX Hang Time (ms)">
               <input type="number" min="0" max="3000" step="50" className="inp mono" value={form.hang_ms} onChange={(e) => upd("hang_ms", Number(e.target.value) || 0)} disabled={!isAdmin} />
             </Field>
-            <Field label="CW Station ID Text (max 32 chars)">
-              <input type="text" maxLength={32} className="inp mono" value={form.cw_id_text} onChange={(e) => upd("cw_id_text", e.target.value.toUpperCase())} disabled={!isAdmin} />
+            <Field label="CW Station ID Text (max 31 chars)">
+              <input type="text" maxLength={31} className="inp mono" value={form.cw_id_text} onChange={(e) => upd("cw_id_text", e.target.value.toUpperCase().replace(/[^A-Z0-9 /.-]/g, ""))} disabled={!isAdmin} />
             </Field>
             <Field label="CW Interval (sec) / WPM" hint="Repeats only during active keyups — silent when idle">
               <div style={{ display: "flex", gap: 8 }}>
@@ -1321,7 +1323,7 @@ function AllstarRfPage({ isAdmin }) {
         <Card title="Saved RF Channel Presets" sub="1-click simplex / split frequency profiles (also callable via DTMF macros!)" className="span-12">
           {isAdmin && (
             <div className="asl-connect-row" style={{ marginBottom: 12 }}>
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. 70cm Hotspot)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value)} />
+              <input type="text" className="inp" maxLength={39} style={{ flex: 1, minWidth: 200 }} placeholder="Preset label (e.g. 70cm Hotspot)" value={newPrLabel} onChange={(e) => setNewPrLabel(e.target.value.replace(/[<>"'`\\$|;]/g, ""))} />
               <button type="button" className="btn ghost" disabled={busy} onClick={addPreset}>+ Save Current RF Settings as Preset</button>
               <button type="button" className="btn primary" disabled={busy} onClick={() => save()}>{busy ? "Applying..." : "Apply & Save RF Settings"}</button>
             </div>
@@ -1482,18 +1484,18 @@ function AllstarLinksPage({ isAdmin }) {
           </div>
           <div className="form-grid">
             <Field label="AllStar Node Number">
-              <input type="text" className="inp mono" placeholder="Node #" value={form.allstar_node || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_node: e.target.value.replace(/[^0-9]/g, "") }))} disabled={!isAdmin} />
+              <input type="text" className="inp mono" maxLength={16} placeholder="Node #" value={form.allstar_node || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_node: e.target.value.replace(/[^0-9]/g, "") }))} disabled={!isAdmin} />
             </Field>
             <Field label="Station Callsign">
-              <input type="text" className="inp mono" placeholder="e.g. N0CALL" value={form.allstar_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_callsign: e.target.value.toUpperCase() }))} disabled={!isAdmin} />
+              <input type="text" className="inp mono" maxLength={16} placeholder="e.g. N0CALL" value={form.allstar_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, allstar_callsign: e.target.value.toUpperCase().replace(/[^A-Z0-9/-]/g, "") }))} disabled={!isAdmin} />
             </Field>
             <Field label="AllStar Node Password (Write-Only)" hint={form.has_allstar_password ? "Stored securely in encrypted vault — leave blank to keep" : "Not yet configured"}>
-              <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_allstar_password ? "•••••••• (encrypted — enter new to replace)" : "Enter AllStar node password"} value={aslPw} onChange={(e) => setAslPw(e.target.value)} disabled={!isAdmin} />
+              <input type="password" className="inp" maxLength={120} autoComplete="new-password" placeholder={form.has_allstar_password ? "•••••••• (encrypted — enter new to replace)" : "Enter AllStar node password"} value={aslPw} onChange={(e) => setAslPw(e.target.value)} disabled={!isAdmin} />
             </Field>
             <Field label="IAX2 UDP Port &amp; Registration Server">
               <div style={{ display: "flex", gap: 8, width: "100%" }}>
                 <input type="number" className="inp mono" style={{ width: 90, flexShrink: 0 }} value={form.allstar_iax_port || 4569} onChange={(e) => setForm((p) => ({ ...p, allstar_iax_port: Number(e.target.value) || 4569 }))} disabled={!isAdmin} />
-                <input type="text" className="inp mono" style={{ flex: "1 1 0", minWidth: 0 }} value={form.allstar_reg_server || "register.allstarlink.org"} onChange={(e) => setForm((p) => ({ ...p, allstar_reg_server: e.target.value }))} disabled={!isAdmin} />
+                <input type="text" className="inp mono" maxLength={95} style={{ flex: "1 1 0", minWidth: 0 }} value={form.allstar_reg_server || "register.allstarlink.org"} onChange={(e) => setForm((p) => ({ ...p, allstar_reg_server: e.target.value.replace(/[^A-Za-z0-9.:-]/g, "") }))} disabled={!isAdmin} />
               </div>
             </Field>
           </div>
@@ -1537,27 +1539,27 @@ function AllstarLinksPage({ isAdmin }) {
               </div>
             </Field>
             <Field label="EchoLink Callsign (-L / -R or Base)">
-              <input type="text" className="inp mono" placeholder="e.g. N0CALL-L" value={form.echolink_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_callsign: e.target.value.toUpperCase() }))} disabled={!isAdmin} />
+              <input type="text" className="inp mono" maxLength={16} placeholder="e.g. N0CALL-L" value={form.echolink_callsign || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_callsign: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "") }))} disabled={!isAdmin} />
             </Field>
             <Field label="EchoLink Password (Write-Only)" hint={form.has_echolink_password ? "Stored securely in encrypted vault — leave blank to keep" : "Not yet configured"}>
-              <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_echolink_password ? "•••••••• (encrypted — enter new to replace)" : "Enter EchoLink password"} value={elPw} onChange={(e) => setElPw(e.target.value)} disabled={!isAdmin} />
+              <input type="password" className="inp" maxLength={120} autoComplete="new-password" placeholder={form.has_echolink_password ? "•••••••• (encrypted — enter new to replace)" : "Enter EchoLink password"} value={elPw} onChange={(e) => setElPw(e.target.value)} disabled={!isAdmin} />
             </Field>
             <Field label="Directory Server">
-              <input type="text" className="inp mono" value={form.echolink_server || "servers.echolink.org"} onChange={(e) => setForm((p) => ({ ...p, echolink_server: e.target.value }))} disabled={!isAdmin} />
+              <input type="text" className="inp mono" maxLength={95} value={form.echolink_server || "servers.echolink.org"} onChange={(e) => setForm((p) => ({ ...p, echolink_server: e.target.value.replace(/[^A-Za-z0-9.:-]/g, "") }))} disabled={!isAdmin} />
             </Field>
             <Field label="Station Location / Banner">
-              <input type="text" className="inp" value={form.echolink_location || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_location: e.target.value }))} placeholder="City, State · LibreNode Hotspot" disabled={!isAdmin} />
+              <input type="text" className="inp" maxLength={63} value={form.echolink_location || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_location: e.target.value.replace(/[<>"'`\\$|;]/g, "") }))} placeholder="City, State · LibreNode Hotspot" disabled={!isAdmin} />
             </Field>
             {(form.echolink_mode === "proxy_manual") && (
               <>
                 <Field label="Manual Proxy Host &amp; Port">
                   <div style={{ display: "flex", gap: 8, width: "100%" }}>
-                    <input type="text" className="inp mono" style={{ flex: "1 1 0", minWidth: 0 }} placeholder="proxy.example.org or IP" value={form.echolink_proxy_host || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_proxy_host: e.target.value }))} disabled={!isAdmin} />
+                    <input type="text" className="inp mono" maxLength={95} style={{ flex: "1 1 0", minWidth: 0 }} placeholder="proxy.example.org or IP" value={form.echolink_proxy_host || ""} onChange={(e) => setForm((p) => ({ ...p, echolink_proxy_host: e.target.value.replace(/[^A-Za-z0-9.:-]/g, "") }))} disabled={!isAdmin} />
                     <input type="number" className="inp mono" style={{ width: 90, flexShrink: 0 }} value={form.echolink_proxy_port || 8100} onChange={(e) => setForm((p) => ({ ...p, echolink_proxy_port: Number(e.target.value) || 8100 }))} disabled={!isAdmin} />
                   </div>
                 </Field>
                 <Field label="Proxy Password (Write-Only)" hint={form.has_echolink_proxy_password ? "Stored encrypted — leave blank to keep (or clear for PUBLIC)" : "Leave blank for PUBLIC"}>
-                  <input type="password" className="inp" autoComplete="new-password" placeholder={form.has_echolink_proxy_password ? "•••••••• (encrypted)" : "PUBLIC"} value={elProxyPw} onChange={(e) => setElProxyPw(e.target.value)} disabled={!isAdmin} />
+                  <input type="password" className="inp" maxLength={63} autoComplete="new-password" placeholder={form.has_echolink_proxy_password ? "•••••••• (encrypted)" : "PUBLIC"} value={elProxyPw} onChange={(e) => setElProxyPw(e.target.value)} disabled={!isAdmin} />
                 </Field>
               </>
             )}
@@ -1667,8 +1669,8 @@ function AllstarLinksPage({ isAdmin }) {
                 <option value="allstar">AllStar</option>
                 <option value="echolink">EchoLink</option>
               </select>
-              <input type="text" className="inp mono" style={{ width: 120 }} placeholder="Node #" value={favNode} onChange={(e) => setFavNode(e.target.value.replace(/[^0-9]/g, ""))} />
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="Favorite Name" value={favLabel} onChange={(e) => setFavLabel(e.target.value)} />
+              <input type="text" className="inp mono" maxLength={16} style={{ width: 120 }} placeholder="Node #" value={favNode} onChange={(e) => setFavNode(e.target.value.replace(/[^0-9]/g, ""))} />
+              <input type="text" className="inp" maxLength={47} style={{ flex: 1, minWidth: 140 }} placeholder="Favorite Name" value={favLabel} onChange={(e) => setFavLabel(e.target.value.replace(/[<>"'`\\$|;]/g, ""))} />
               <button type="button" className="btn ghost" onClick={addFav}>+ Add Favorite</button>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1697,8 +1699,8 @@ function AllstarLinksPage({ isAdmin }) {
           </div>
           {isAdmin && wifi && wifi.present && (
             <div className="asl-connect-row" style={{ marginBottom: 0 }}>
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 120 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} />
-              <input type="password" className="inp" style={{ flex: 1, minWidth: 120 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
+              <input type="text" className="inp" maxLength={32} style={{ flex: 1, minWidth: 120 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value.replace(/["\\`$;{}]/g, ""))} />
+              <input type="password" className="inp" maxLength={63} style={{ flex: 1, minWidth: 120 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
               <button type="button" className="btn primary sm" disabled={busy || !wifiSsid} onClick={saveWifi}>Connect Wi-Fi</button>
             </div>
           )}
@@ -1891,7 +1893,7 @@ function AllstarDtmfPage({ isAdmin }) {
           {isAdmin && (
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end", paddingTop: 10, borderTop: "1px solid var(--border)" }}>
               <Field label="Optional RF DTMF Security PIN Prefix (Write-Only)" hint={form.has_dtmf_pin ? "PIN active — all RF commands must start with PIN" : "None (open to local PL/RF users)"}>
-                <input type="password" className="inp mono" style={{ width: 220 }} placeholder={form.has_dtmf_pin ? "•••• (configured)" : "e.g. 99"} value={pinInput} onChange={(e) => setPinInput(e.target.value.replace(/[^0-9A-D*#]/g, ""))} />
+                <input type="password" className="inp mono" maxLength={15} style={{ width: 220 }} placeholder={form.has_dtmf_pin ? "•••• (configured)" : "e.g. 99"} value={pinInput} onChange={(e) => setPinInput(e.target.value.replace(/[^0-9A-D*#]/g, ""))} />
               </Field>
               <button type="button" className="btn primary" disabled={busy} onClick={() => save()}>Save DTMF Settings</button>
               {form.has_dtmf_pin && (
@@ -1904,12 +1906,12 @@ function AllstarDtmfPage({ isAdmin }) {
         <Card title="Custom DTMF Tone Actions &amp; Macros" sub="Map any RF DTMF sequence (e.g. *51, *60, #9) to 1-touch node links, presets, or controls" className="span-12">
           {isAdmin && (
             <div className="asl-connect-row">
-              <input type="text" className="inp mono" style={{ width: 95 }} placeholder="*51" value={newCode} onChange={(e) => setNewCode(e.target.value.toUpperCase().replace(/[^0-9A-D*#]/g, ""))} />
-              <input type="text" className="inp" style={{ flex: 1, minWidth: 150 }} placeholder="Action Description" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} />
+              <input type="text" className="inp mono" maxLength={15} style={{ width: 95 }} placeholder="*51" value={newCode} onChange={(e) => setNewCode(e.target.value.toUpperCase().replace(/[^0-9A-D*#]/g, ""))} />
+              <input type="text" className="inp" maxLength={47} style={{ flex: 1, minWidth: 150 }} placeholder="Action Description" value={newLabel} onChange={(e) => setNewLabel(e.target.value.replace(/[<>"'`\\$|;]/g, ""))} />
               <select className="inp" style={{ minWidth: 220 }} value={newAction} onChange={(e) => setNewAction(e.target.value)}>
                 {ALLSTAR_MACRO_ACTIONS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
               </select>
-              <input type="text" className="inp mono" style={{ width: 130 }} placeholder="Target / Node #" value={newTarget} onChange={(e) => setNewTarget(e.target.value)} />
+              <input type="text" className="inp mono" maxLength={47} style={{ width: 130 }} placeholder="Target / Node #" value={newTarget} onChange={(e) => setNewTarget(e.target.value.replace(/[<>"'`\\$|;]/g, ""))} />
               <button type="button" className="btn primary" disabled={busy || !newCode.trim()} onClick={addMacro}>+ Add Macro</button>
             </div>
           )}
@@ -2149,9 +2151,10 @@ function NetworkPage({ isAdmin }) {
                   <input
                     type="text"
                     className="inp mono"
+                    maxLength={15}
                     placeholder="192.168.1.50"
                     value={form.static_ip}
-                    onChange={(e) => setForm((p) => ({ ...p, static_ip: e.target.value.trim() }))}
+                    onChange={(e) => setForm((p) => ({ ...p, static_ip: e.target.value.replace(/[^0-9.]/g, "") }))}
                     disabled={busy}
                   />
                 </Field>
@@ -2159,9 +2162,10 @@ function NetworkPage({ isAdmin }) {
                   <input
                     type="text"
                     className="inp mono"
+                    maxLength={15}
                     placeholder="255.255.255.0"
                     value={form.static_netmask}
-                    onChange={(e) => setForm((p) => ({ ...p, static_netmask: e.target.value.trim() }))}
+                    onChange={(e) => setForm((p) => ({ ...p, static_netmask: e.target.value.replace(/[^0-9.]/g, "") }))}
                     disabled={busy}
                   />
                 </Field>
@@ -2169,9 +2173,10 @@ function NetworkPage({ isAdmin }) {
                   <input
                     type="text"
                     className="inp mono"
+                    maxLength={15}
                     placeholder="192.168.1.1"
                     value={form.static_gateway}
-                    onChange={(e) => setForm((p) => ({ ...p, static_gateway: e.target.value.trim() }))}
+                    onChange={(e) => setForm((p) => ({ ...p, static_gateway: e.target.value.replace(/[^0-9.]/g, "") }))}
                     disabled={busy}
                   />
                 </Field>
@@ -2257,8 +2262,8 @@ function NetworkPage({ isAdmin }) {
             {wifi && wifi.ip && <Pill tone="ok" className="mono">{wifi.ip}</Pill>}
           </div>
           <div className="asl-connect-row" style={{ marginBottom: 0 }}>
-            <input type="text" className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value)} />
-            <input type="password" className="inp" style={{ flex: 1, minWidth: 140 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
+            <input type="text" className="inp" maxLength={32} style={{ flex: 1, minWidth: 140 }} placeholder="Wi-Fi SSID" value={wifiSsid} onChange={(e) => setWifiSsid(e.target.value.replace(/["\\`$;{}]/g, ""))} />
+            <input type="password" className="inp" maxLength={63} style={{ flex: 1, minWidth: 140 }} placeholder="WPA2 Passphrase" value={wifiPsk} onChange={(e) => setWifiPsk(e.target.value)} />
             <button type="button" className="btn primary sm" disabled={busy || !wifiSsid} onClick={saveWifi}>Connect Wi-Fi</button>
           </div>
         </Card>
@@ -2781,6 +2786,7 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
                 <input
                   type="text"
                   className="inp mono"
+                  maxLength={8}
                   placeholder="KSEA"
                   value={form.wx_station}
                   onChange={(e) => setForm((p) => ({ ...p, wx_station: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8) }))}
@@ -2794,9 +2800,10 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
                 <input
                   type="text"
                   className="inp"
+                  maxLength={31}
                   placeholder="Seattle"
                   value={form.wx_station}
-                  onChange={(e) => setForm((p) => ({ ...p, wx_station: e.target.value.slice(0, 31) }))}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_station: e.target.value.replace(/[^A-Za-z0-9 ,._+-]/g, "").slice(0, 31) }))}
                   disabled={!isAdmin || busy}
                 />
               </Field>
@@ -2859,9 +2866,10 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
                 <input
                   type="url"
                   className="inp mono"
+                  maxLength={191}
                   placeholder="https://example.org/api/weather.json"
                   value={form.wx_custom_url}
-                  onChange={(e) => setForm((p) => ({ ...p, wx_custom_url: e.target.value.slice(0, 191) }))}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_custom_url: e.target.value.replace(/[\s<>"'`\\|;]/g, "").slice(0, 191) }))}
                   disabled={!isAdmin || busy}
                 />
               </Field>

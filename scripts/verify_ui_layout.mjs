@@ -216,6 +216,21 @@ function auditElementTree(node, label) {
     }
   }
 
+  // Check every text/password/url input and textarea has an explicit maxLength boundary
+  if (node.type === "input") {
+    const t = String(props.type || "text").toLowerCase();
+    if (t === "text" || t === "password" || t === "url" || t === "email" || t === "search") {
+      if (!(Number(props.maxLength) > 0)) {
+        fail(`[${label}] <input type="${t}" placeholder="${props.placeholder || ""}"> is missing an explicit maxLength boundary`);
+      }
+    }
+  }
+  if (node.type === "textarea") {
+    if (!(Number(props.maxLength) > 0)) {
+      fail(`[${label}] <textarea placeholder="${props.placeholder || ""}"> is missing an explicit maxLength boundary`);
+    }
+  }
+
   // Check .asl-meter-grid / .asl-quad-grid child counts are clean multiples of 4 (4, 8, ...)
   if (tokens.has("asl-meter-grid") || tokens.has("asl-quad-grid")) {
     if (kids.length === 0 || (kids.length % 4 !== 0 && kids.length % 2 !== 0)) {
@@ -266,6 +281,8 @@ const cases = [
   ["NetworkPage (static)",     sandbox.NetworkPage,      { isAdmin: true                     }, [{ ok: true, eth_mode: "static", active_ip: "198.51.100.10", eth_carrier: true }, { eth_mode: "static", static_ip: "198.51.100.10", static_netmask: "255.255.255.0", static_gateway: "198.51.100.1", ip_voice_engine: "tmc0281", dhcp_fallback_en: true, announce_ip_on_dhcp: true }]],
   ["SecurityPage (enabled)",   sandbox.SecurityPage,     { auth: { username: "admin", role: "admin", enabled: true }  }, []],
   ["SecurityPage (open)",      sandbox.SecurityPage,     { auth: { username: "admin", role: "admin", enabled: false } }, []],
+  ["LoginGate (signin)",       sandbox.LoginGate,        { allowRegister: true, onLoggedIn: () => {} }, ["signin"]],
+  ["LoginGate (register)",     sandbox.LoginGate,        { allowRegister: true, onLoggedIn: () => {} }, ["register"]],
   ["QuickGuidePage",           sandbox.QuickGuidePage,   {}, []],
 ];
 for (const src of ["nws_metar", "open_meteo", "wttr", "custom_url"]) {

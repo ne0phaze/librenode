@@ -39,15 +39,61 @@ typedef struct {
     char   error[128];
 } AslWeatherData;
 
+// Strict URL validator: requires http:// or https://, printable ASCII with no shell/HTML chars,
+// and blocks SSRF targets (loopback, 0.0.0.0, cloud metadata 169.254.0.0/16, IPv6 ::1/fe80::).
+static int asl_wx_url_is_safe(const char* url) {
+    if (!url || !url[0]) return 0;
+    const char* host_start = NULL;
+    if (strncmp(url, "https://", 8) == 0) host_start = url + 8;
+    else if (strncmp(url, "http://", 7) == 0) host_start = url + 7;
+    else return 0;
+
+    size_t ulen = strlen(url);
+    if (ulen > 191) return 0;
+    for (size_t i = 0; i < ulen; ++i) {
+        unsigned char c = (unsigned char)url[i];
+        if (c < 0x21 || c > 0x7E) return 0;
+        if (c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '\\' || c == '|' || c == ';') return 0;
+    }
+    // Extract hostname (reject embedded credentials user:pass@host)
+    const char* p = host_start;
+    char host[128] = "";
+    size_t hi = 0;
+    if (*p == '[') {
+        p++;
+        while (*p && *p != ']' && *p != '/' && hi + 1 < sizeof(host)) host[hi++] = (char)tolower((unsigned char)*p++);
+        if (*p != ']') return 0;
+    } else {
+        while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#' && hi + 1 < sizeof(host)) {
+            if (*p == '@') return 0; // disallow userinfo@host SSRF tricks
+            host[hi++] = (char)tolower((unsigned char)*p++);
+        }
+    }
+    host[hi] = '\0';
+    if (hi < 2) return 0;
+    // Scan authority portion before first '/' for '@'
+    for (const char* q = host_start; *q && *q != '/'; ++q) {
+        if (*q == '@') return 0;
+    }
+    if (strcmp(host, "localhost") == 0 || strstr(host, ".localhost") != NULL ||
+        strcmp(host, "::1") == 0 || strncmp(host, "fe80:", 5) == 0 ||
+        strncmp(host, "::ffff:127.", 11) == 0 || strncmp(host, "::ffff:169.254.", 15) == 0) {
+        return 0;
+    }
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = 0;
+    if (sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4) {
+        if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
+        if (a == 127 || a == 0) return 0;                  // loopback / unspecified
+        if (a == 169 && b == 254) return 0;                // link-local / cloud metadata
+    }
+    return 1;
+}
+
 static int asl_wx_curl_get(const char* url, char* out, size_t out_sz) {
     if (!url || !url[0] || !out || out_sz < 16) return -1;
     out[0] = '\0';
-    // Strict scheme & control-character guard (zero shell, passed as single argv)
-    if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) return -1;
-    for (const char* p = url; *p; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x21 || c > 0x7E) return -1;
-    }
+    if (!asl_wx_url_is_safe(url)) return -1;
     const char* curl_bin = (access("/usr/bin/curl", X_OK) == 0) ? "/usr/bin/curl" : "curl";
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
@@ -64,7 +110,10 @@ static int asl_wx_curl_get(const char* url, char* out, size_t out_sz) {
         snprintf(ubuf, sizeof(ubuf), "%.319s", url);
         char* argv[] = {
             (char*)curl_bin, (char*)"-fsSL", (char*)"--max-time", (char*)"8",
-            (char*)"-A", (char*)"LibreNode/1.1", ubuf, NULL
+            (char*)"--max-redirs", (char*)"2",
+            (char*)"--proto", (char*)"=http,https",
+            (char*)"--proto-redir", (char*)"=http,https",
+            (char*)"-A", (char*)"LibreNode/1.1", (char*)"--", ubuf, NULL
         };
         execvp(curl_bin, argv);
         _exit(127);
@@ -233,9 +282,8 @@ static int asl_wx_fetch(const AllstarConfig* cfg, int sim_mode, AslWeatherData* 
         snprintf(out->station, sizeof(out->station), "%.47s", loc);
         snprintf(url, sizeof(url), "https://wttr.in/%s?format=j1", loc);
     } else if (strcmp(src, "custom_url") == 0) {
-        if (strncmp(cfg->wx_custom_url, "https://", 8) != 0 &&
-            strncmp(cfg->wx_custom_url, "http://", 7) != 0) {
-            snprintf(out->error, sizeof(out->error), "Custom weather URL must start with http:// or https://");
+        if (!asl_wx_url_is_safe(cfg->wx_custom_url)) {
+            snprintf(out->error, sizeof(out->error), "Custom weather URL must be a safe public http:// or https:// endpoint");
             return -1;
         }
         snprintf(out->station, sizeof(out->station), "Custom URL");

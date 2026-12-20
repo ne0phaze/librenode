@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 
 // ============================================================================
 // Hardened Multi-User Authentication, RBAC & Access-Review Engine
@@ -871,23 +872,8 @@ static int asl_auth_extract_token(const char* req, const char* raw_path, char ou
         }
         scan = line_end ? line_end : NULL;
     }
-    // 3. Query string: ?token=<64-hex> or &token=<64-hex>
-    if (raw_path) {
-        const char* q = strchr(raw_path, '?');
-        if (q) {
-            const char* p = strstr(q, "token=");
-            if (p && (p == q + 1 || *(p - 1) == '&')) {
-                p += 6;
-                size_t i = 0;
-                while (i < 64 && p[i] && p[i] != '&' && p[i] != ' ' && p[i] != '\r' && p[i] != '\n') {
-                    out_tok[i] = p[i]; i++;
-                }
-                out_tok[i] = '\0';
-                if (asl_auth_is_hex64(out_tok)) return 1;
-                out_tok[0] = '\0';
-            }
-        }
-    }
+    // Query-string tokens (?token=...) are intentionally NOT accepted to prevent leakage in logs/history/Referer.
+    (void)raw_path;
     return 0;
 }
 
@@ -1221,15 +1207,30 @@ ASL_AUTH_FN int asl_https_regen_selfsigned(const char* cn) {
             unsigned char c = (unsigned char)cn[i];
             if (isalnum(c) || c == '-' || c == '.') safe_cn[o++] = (char)c;
         }
-        if (o >= 2) safe_cn[o] = '\0';
+        if (o >= 2 && safe_cn[0] != '-') safe_cn[o] = '\0';
+        else snprintf(safe_cn, sizeof(safe_cn), "librenode.local");
     }
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes "
-             "-keyout '%.279s' -out '%.279s' -subj '/CN=%.63s/O=LibreNode' >/dev/null 2>&1",
-             asl_https_key_path(), asl_https_cert_path(), safe_cn);
-    int rc = system(cmd);
-    if (rc == 0) {
+    char subj[128];
+    snprintf(subj, sizeof(subj), "/CN=%.63s/O=LibreNode", safe_cn);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        for (int fd = 3; fd < 256; ++fd) close(fd);
+        char* argv[] = {
+            (char*)"openssl", (char*)"req", (char*)"-x509", (char*)"-newkey", (char*)"rsa:2048",
+            (char*)"-sha256", (char*)"-days", (char*)"3650", (char*)"-nodes",
+            (char*)"-keyout", (char*)asl_https_key_path(),
+            (char*)"-out", (char*)asl_https_cert_path(),
+            (char*)"-subj", subj, NULL
+        };
+        execvp("openssl", argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
         (void)chmod(asl_https_key_path(), 0600);
         (void)chmod(asl_https_cert_path(), 0644);
         asl_https_reload_tls();
