@@ -630,7 +630,7 @@ function AllstarNodePage({ isAdmin, canOperate }) {
               </table>
             </div>
           )}
-          <div className="dim mono" style={{ fontSize: "0.73rem", marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+          <div className="dim mono asl-card-footer" style={{ fontSize: "0.73rem", borderTop: "1px solid var(--border)" }}>
             Codec priority: SLIN → ULAW → ALAW → G.726 → ADPCM → GSM
           </div>
         </Card>
@@ -1301,18 +1301,20 @@ function AllstarRfPage({ isAdmin }) {
               <input type="checkbox" checked={form.parrot_feedback_en !== false} onChange={(e) => upd("parrot_feedback_en", e.target.checked)} disabled={!isAdmin} /> Parrot Voice Report (*55)
             </label>
           </div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginTop: 12, padding: "8px 10px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.8rem" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <span className="dim">Node IP:</span>
-              <b className="mono">{(status && status.ip_addr) ? status.ip_addr : "—"}</b>
-              {status && status.ip_iface && <span className="dim mono">({status.ip_iface})</span>}
-              {status && status.dhcp_fallback && <Pill tone="warn">DHCP Fallback</Pill>}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginTop: "auto", paddingTop: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", width: "100%", padding: "8px 10px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)", fontSize: "0.8rem" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="dim">Node IP:</span>
+                <b className="mono">{(status && status.ip_addr) ? status.ip_addr : "—"}</b>
+                {status && status.ip_iface && <span className="dim mono">({status.ip_iface})</span>}
+                {status && status.dhcp_fallback && <Pill tone="warn">DHCP Fallback</Pill>}
+              </div>
+              {isAdmin && (
+                <button type="button" className="btn ghost sm" disabled={busy} onClick={triggerAnnounceIp}>
+                  Announce IP over RF (*82)
+                </button>
+              )}
             </div>
-            {isAdmin && (
-              <button type="button" className="btn ghost sm" disabled={busy} onClick={triggerAnnounceIp}>
-                Announce IP over RF (*82)
-              </button>
-            )}
           </div>
         </Card>
 
@@ -1648,7 +1650,7 @@ function AllstarLinksPage({ isAdmin }) {
         </Card>
 
         {isAdmin && (
-          <Card title="Save &amp; Favorite Nodes" className="span-7">
+          <Card title="Save &amp; Favorite Nodes" className="span-12">
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
               <button type="button" className="btn primary" disabled={busy} onClick={() => saveCreds()}>
                 {busy ? "Encrypting & Saving..." : "Save AllStar & EchoLink Credentials"}
@@ -1684,7 +1686,7 @@ function AllstarLinksPage({ isAdmin }) {
         )}
 
         {/* USB Wi-Fi Dongle Helper */}
-        <Card title="USB Wi-Fi Dongle (Portable Hotspot)" sub="Optional wlan0 adapter via SDR USB-OTG (RT5370 / RTL8192CU / RTL8188EU)" className="span-5">
+        <Card title="USB Wi-Fi Dongle (Portable Hotspot)" sub="Optional wlan0 adapter via SDR USB-OTG (RT5370 / RTL8192CU / RTL8188EU)" className="span-6">
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
             <Pill tone={wifi && wifi.present ? (wifi.state === "COMPLETED" ? "ok" : "warn") : "muted"} dot>
               {wifi && wifi.present ? `wlan0: ${wifi.state}${wifi.ssid ? ` (${wifi.ssid})` : ""}${wifi.ip ? ` · ${wifi.ip}` : ""}` : "No USB Wi-Fi dongle detected (using Ethernet / USB)"}
@@ -1831,7 +1833,7 @@ function AllstarDtmfPage({ isAdmin }) {
     <div className="page">
       <div className="grid">
         <Card title="Hardware DTMF Decoder &amp; Built-In SHARI / app_rpt Commands" sub="Decoded directly inside Zynq-7020 FPGA 8-tone Goertzel engine with audio muting gate" className="span-12">
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginBottom: 14 }}>
+          <div className="asl-quad-grid asl-check-grid">
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
               <input type="checkbox" checked={!!form.dtmf_en} onChange={(e) => setForm((p) => ({ ...p, dtmf_en: e.target.checked }))} disabled={!isAdmin} />
               <b>Enable FPGA Hardware DTMF Decoder</b>
@@ -2067,7 +2069,7 @@ function NetworkPage({ isAdmin }) {
             </div>
           }
         >
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+          <div className="asl-quad-grid" style={{ marginBottom: 0 }}>
             <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--inset)", border: "1px solid var(--border)" }}>
               <div className="dim" style={{ fontSize: "0.72rem" }}>Active IPv4 ({(net && net.active_iface) || "eth0"})</div>
               <div className="mono" style={{ fontSize: "1rem", fontWeight: 700, marginTop: 2 }}>{(net && net.active_ip) || "—"}</div>
@@ -2546,8 +2548,8 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
             <b>Enable Scheduled Time Announcements</b>
           </label>
 
-          <div className="asl-form-grid">
-            <Field label="Time Voice Engine" style={{ gridColumn: "1 / -1" }} hint="Standalone engine for Time (*81 &amp; scheduled) — completely separate from Weather &amp; IP">
+          <div className="asl-field-full">
+            <Field label="Time Voice Engine" hint="Standalone engine for Time (*81 &amp; scheduled) — completely separate from Weather &amp; IP">
               <select
                 className="inp"
                 value={form.time_voice_engine}
@@ -2557,7 +2559,9 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
                 {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
               </select>
             </Field>
+          </div>
 
+          <div className="asl-form-grid">
             <Field label="When to Announce (Schedule)">
               <select
                 className="inp"
@@ -2723,8 +2727,8 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
             </label>
           </div>
 
-          <div className="asl-form-grid">
-            <Field label="Weather Voice Engine" style={{ gridColumn: "1 / -1" }} hint="Standalone engine for Weather (*83 / *A2 &amp; scheduled) — completely separate from Time &amp; IP">
+          <div className="asl-field-full">
+            <Field label="Weather Voice Engine" hint="Standalone engine for Weather (*83 / *A2 &amp; scheduled) — completely separate from Time &amp; IP">
               <select
                 className="inp"
                 value={form.wx_voice_engine}
@@ -2734,7 +2738,9 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
                 {ASL_VOICE_ENGINES.map((ve) => <option key={ve.id} value={ve.id}>{ve.label}</option>)}
               </select>
             </Field>
+          </div>
 
+          <div className="asl-form-grid">
             <Field label="Weather Source">
               <select
                 className="inp"
@@ -2800,19 +2806,6 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
               </>
             )}
 
-            {form.wx_source === "custom_url" && (
-              <Field label="Manual Weather Endpoint URL" hint="Returns JSON with temp_f/temp_c/temp, wind_mph, wind_deg, humidity, sky/cover, precip/wxString" style={{ gridColumn: "1 / -1" }}>
-                <input
-                  type="url"
-                  className="inp mono"
-                  placeholder="https://example.org/api/weather.json"
-                  value={form.wx_custom_url}
-                  onChange={(e) => setForm((p) => ({ ...p, wx_custom_url: e.target.value.slice(0, 191) }))}
-                  disabled={!isAdmin || busy}
-                />
-              </Field>
-            )}
-
             <Field label="Units">
               <select
                 className="inp"
@@ -2839,6 +2832,20 @@ function AnnouncementsPage({ isAdmin, canOperate }) {
               </Field>
             )}
           </div>
+          {form.wx_source === "custom_url" && (
+            <div className="asl-field-full" style={{ marginTop: 16, marginBottom: 0 }}>
+              <Field label="Manual Weather Endpoint URL" hint="Returns JSON with temp_f/temp_c/temp, wind_mph, wind_deg, humidity, sky/cover, precip/wxString">
+                <input
+                  type="url"
+                  className="inp mono"
+                  placeholder="https://example.org/api/weather.json"
+                  value={form.wx_custom_url}
+                  onChange={(e) => setForm((p) => ({ ...p, wx_custom_url: e.target.value.slice(0, 191) }))}
+                  disabled={!isAdmin || busy}
+                />
+              </Field>
+            </div>
+          )}
         </Card>
 
         {/* Card 4: Local Parrot (*55) 55553-Style Audio Feedback */}

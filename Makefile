@@ -15,7 +15,7 @@ GSM_HOST_OBJS := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_host/%.o,$(GSM_SRCS))
 GSM_ARM_OBJS  := $(patsubst $(GSM_DIR)/src/%.c,build/gsm_arm/%.o,$(GSM_SRCS))
 ALLSTAR_HDRS  := sw/allstar_crypto.h sw/allstar_auth.h sw/allstar_config.h sw/allstar_fpga.h sw/allstar_audio_dsp.h sw/allstar_codecs.h sw/allstar_voice_prompts.h sw/allstar_lpc_synth.h sw/allstar_lpc_vocab.h sw/allstar_weather.h sw/echolink_client.h sw/allstar_net.h
 
-.PHONY: all host arm web verify verify-rtl verify-codecs verify-echolink verify-http release clean
+.PHONY: all host arm web verify verify-rtl verify-codecs verify-echolink verify-ui verify-http release clean
 
 all: host web
 
@@ -61,6 +61,10 @@ verify-codecs: sim/test_allstar_codecs
 
 verify-echolink: sim/test_echolink
 	./sim/test_echolink
+
+verify-ui: web
+	@echo "=== LibreNode Multi-Viewport UI Layout & Alignment Verification ==="
+	node scripts/verify_ui_layout.mjs
 
 verify-http: sim/librenode_daemon web/index.html
 	@echo "=== LibreNode Daemon, Web UI & Security/Auth/HTTPS Smoke Test ==="
@@ -132,7 +136,7 @@ verify-http: sim/librenode_daemon web/index.html
 	echo "$$LOGJ" | grep -q '"CSRF_BLOCKED"'; \
 	echo "PASS: LibreNode HTTP Web UI, Auth/RBAC, CSRF, Remote Lockout, HTTPS & Audit Log smoke test passed."
 
-verify: verify-rtl verify-codecs verify-echolink verify-http
+verify: verify-rtl verify-codecs verify-echolink verify-ui verify-http
 	@echo "=== ALL LIBRENODE VERIFICATION CHECKS PASSED ==="
 
 release: arm web
