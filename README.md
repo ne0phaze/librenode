@@ -52,8 +52,8 @@ Both outbound and inbound IAX2 links negotiate the highest-quality shared codec 
 ## Quick Start (Bootable MicroSD Card Image)
 
 1. Download the release archive for your board from **Releases**:
-   - `librenode-libre-v1.1.0.zip` (LibreSDR Zynq-7020)
-   - `librenode-plutoskyr2-v1.1.0.zip` (PlutoSky R2 Zynq-7020)
+   - `librenode-libre-v1.1.1.zip` (LibreSDR Zynq-7020)
+   - `librenode-plutoskyr2-v1.1.1.zip` (PlutoSky R2 Zynq-7020)
 2. Format a microSD card as **FAT32** and copy **all files and folders inside `sdimg/`** directly to the root of the microSD card (`BOOT.bin`, `uImage`, `devicetree.dtb`, `uEnv.txt`, `system_top.bin`, `uramdisk.image.xz`, `librenode/`).
 3. Insert the microSD card into your SDR board and power on.
 4. Open **`http://<board-ip>/`** or **`https://<board-ip>/`** from any desktop or smartphone browser.

@@ -33,7 +33,7 @@ How it works (lossless, zero root required):
      and writes `sdimg/librenode/fpga_util.json`.
 
 Usage:
-  python3 scripts/build_sd_release.py --board libre --version v1.1.0 <upstream_sd_dir_or_zip> [output.zip]
+  python3 scripts/build_sd_release.py --board libre --version v1.1.1 <upstream_sd_dir_or_zip> [output.zip]
   python3 scripts/build_sd_release.py --ramdisk <src uramdisk.image.xz> <dst uramdisk.image.xz>
 """
 
@@ -710,7 +710,7 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description="Build bootable FAT32 SD card release zip for LibreNode")
     ap.add_argument("--board", choices=["libre", "plutoskyr2"], default="libre")
-    ap.add_argument("--version", default="v1.1.0")
+    ap.add_argument("--version", default="v1.1.1")
     ap.add_argument("upstream", help="Path to upstream Zynq-7020 Linux base zip or extracted dir containing sdimg/")
     ap.add_argument("output", nargs="?", default=None, help="Output .zip path")
     args = ap.parse_args()
