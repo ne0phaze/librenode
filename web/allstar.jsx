@@ -1834,37 +1834,58 @@ function AllstarDtmfPage({ isAdmin }) {
       <div className="grid">
         <Card title="Hardware DTMF Decoder &amp; Built-In SHARI / app_rpt Commands" sub="Decoded directly inside Zynq-7020 FPGA 8-tone Goertzel engine with audio muting gate" className="span-12">
           <div className="asl-quad-grid asl-check-grid">
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_en} onChange={(e) => setForm((p) => ({ ...p, dtmf_en: e.target.checked }))} disabled={!isAdmin} />
-              <b>Enable FPGA Hardware DTMF Decoder</b>
+              <span className="asl-check-text">
+                <b>Enable FPGA Hardware DTMF Decoder</b>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_mute_audio} onChange={(e) => setForm((p) => ({ ...p, dtmf_mute_audio: e.target.checked }))} disabled={!isAdmin} />
-              Mute DTMF Tones to AllStar Network
+              <span className="asl-check-text">
+                <span>Mute DTMF Tones to AllStar Network</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_allow_connect} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_connect: e.target.checked }))} disabled={!isAdmin} />
-              Allow Connect (<span className="mono">*2 / *3 / *33xxxxxx</span>)
+              <span className="asl-check-text">
+                <span>Allow Connect</span>
+                <span className="mono asl-check-code">(*2 / *3 / *33xxxxxx)</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_allow_disconnect} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_disconnect: e.target.checked }))} disabled={!isAdmin} />
-              Allow Disconnect (<span className="mono">*1 / *73</span>)
+              <span className="asl-check-text">
+                <span>Allow Disconnect</span>
+                <span className="mono asl-check-code">(*1 / *73)</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_allow_parrot} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_parrot: e.target.checked }))} disabled={!isAdmin} />
-              Allow RF Audio Parrot (<span className="mono">*55</span>)
+              <span className="asl-check-text">
+                <span>Allow RF Audio Parrot</span>
+                <span className="mono asl-check-code">(*55)</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_allow_status} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_status: e.target.checked }))} disabled={!isAdmin} />
-              Allow Status, Time, IP &amp; WX (<span className="mono">*70 / *81 / *82 / *83</span>)
+              <span className="asl-check-text">
+                <span>Allow Status, Time, IP &amp; WX</span>
+                <span className="mono asl-check-code">(*70 / *81 / *82 / *83)</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={!!form.dtmf_allow_cwid} onChange={(e) => setForm((p) => ({ ...p, dtmf_allow_cwid: e.target.checked }))} disabled={!isAdmin} />
-              Allow Forced CW ID (<span className="mono">*80</span>)
+              <span className="asl-check-text">
+                <span>Allow Forced CW ID</span>
+                <span className="mono asl-check-code">(*80)</span>
+              </span>
             </label>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <label className="asl-check-item">
               <input type="checkbox" checked={form.announce_ip_on_dhcp !== false} onChange={(e) => setForm((p) => ({ ...p, announce_ip_on_dhcp: e.target.checked }))} disabled={!isAdmin} />
-              Auto-Announce IP over TX on DHCP Lease
+              <span className="asl-check-text">
+                <span>Auto-Announce IP over TX on DHCP Lease</span>
+              </span>
             </label>
           </div>
           {isAdmin && (

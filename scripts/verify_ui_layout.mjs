@@ -131,6 +131,23 @@ function flattenChildren(children) {
   return out;
 }
 
+const INLINE_TEXT_TAGS = new Set(["span", "b", "strong", "code", "em", "i", "a", "small"]);
+
+function flattenRawChildren(children) {
+  const out = [];
+  const walk = (c) => {
+    if (c == null || typeof c === "boolean") return;
+    if (Array.isArray(c)) { c.forEach(walk); return; }
+    if (c && typeof c === "object" && c.type === React.Fragment) {
+      walk(c.props && c.props.children);
+      return;
+    }
+    out.push(c);
+  };
+  walk(children);
+  return out;
+}
+
 function getSpan(el) {
   const cls = String((el && el.props && el.props.className) || "");
   const m = cls.match(/\bspan-(\d+)\b/);
@@ -183,6 +200,19 @@ function auditElementTree(node, label) {
       if (st.gridColumn && String(st.gridColumn).includes("-1")) {
         fail(`[${label}] Mixed gridColumn:"${st.gridColumn}" inside .form-grid/.asl-form-grid breaks :last-child:nth-child(odd) gap-filling; move into .asl-field-full`);
       }
+    }
+  }
+
+  // Check flex/inline-flex containers NEVER mix raw text (e.g. '(' or ')') with inline element children
+  // which CSS Flexbox splits into separate flex columns and scatters across the row!
+  const st = props.style || {};
+  const isFlex = st.display === "flex" || st.display === "inline-flex" || tokens.has("asl-check-item") || tokens.has("asl-toggle-row");
+  if (isFlex) {
+    const rawKids = flattenRawChildren(props.children);
+    const nonEmptyText = rawKids.filter((k) => (typeof k === "string" || typeof k === "number") && String(k).trim().length > 0);
+    const inlineElems = rawKids.filter((k) => k && typeof k === "object" && INLINE_TEXT_TAGS.has(k.type));
+    if (nonEmptyText.length > 0 && inlineElems.length > 0) {
+      fail(`[${label}] <${String(node.type)}> mixes bare text (${JSON.stringify(nonEmptyText.map(String))}) with inline elements inside flex container — wrap label text in a single <span> (and put parenthesized codes on their own line)`);
     }
   }
 
