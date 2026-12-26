@@ -2,6 +2,11 @@
 
 **Open-Source Standalone FPGA RF Hotspot for Zynq-7020 / AD936x SDRs** *(compatible with AllStarLink® & EchoLink® networks)*
 
+[![LibreNode v1.1.1 Hero Showcase — Click to Launch Interactive Demo](docs/images/librenode-hero.png)](https://w7itl.org/projects/librenode/demo/)
+
+> **Live Interactive Demo:** [**Try LibreNode in Your Browser →**](https://w7itl.org/projects/librenode/demo/) — Sign in through the demo login gate, explore all 8 live dashboard pages, key up the simulated VHF handheld radio, dial **`*83`**, and hear the hotspot announce live weather, time (`*81`), IP (`*82`), parrot (`*55`), and Morse CW ID (`*80`) using the real **Natural Spoken Voice**, **TalkiePCM TMS5220**, and **Hardware CW** engines via Web Audio.  
+> **Project Page:** [w7itl.org/projects/librenode](https://w7itl.org/projects/librenode/)
+
 Turn a Zynq-7020 + AD9361/AD9363 SDR board (**LibreSDR**, **PlutoSky R2**, and compatible Zynq-7020 transceivers) into a self-contained, multi-band amateur radio RF hotspot — **no Raspberry Pi, no Asterisk installation, and no USB soundcard required**.
 
 Everything runs directly on the SDR board:
@@ -9,6 +14,23 @@ Everything runs directly on the SDR board:
 - **Standalone C IAX2 & EchoLink Engine (`sw/`)**: Direct AllStarLink registration & DNS SRV node lookup, outbound & optional inbound IAX2 linking, RFC 5456 `CALLTOKEN` + `NEW` retransmission/timeouts, **7 audio codecs** in quality-priority order, **full EchoLink TCP:5200 directory login + auto Node # discovery + 4-frame GSM `0xC0` RTP + RTCP SDES/BYE + NAT/CGNAT Auto Public Proxy & Manual Proxy (`TCP:8100`)**, **3 completely independent RF Voice Engines** (TalkiePCM TMS5220 LPC-10, standalone Natural Spoken Voice G.711 µ-law, and Hardware Morse CW) for **Time (`*81`), Weather (`*83`/`*A2`), IP/DHCP (`*82`/`*A1`), and 55553-style Local Parrot (`*55`) audio/deviation feedback**, plus an encrypted credential vault (`0600`, device-bound SHA-256 CTR).
 - **Responsive Web Dashboard (`web/`)**: Self-contained offline single-file UI with desktop & smartphone layouts, live RF S-Meter, FM Deviation meter, real-time AllStar Audio VU meter, Node TX Keyed indicator, interactive DTMF keypad, multi-band simplex/duplex frequency picker, **Network & IP (`#network`)** page with Static-IP → DHCP fallback, **Time & Weather (`#announcements`)** scheduler with multi-source weather feeds & speech cadence control, custom DTMF macro editor, and a full **Security & Logs** management screen.
 - **Built-in HTTPS/TLS, Login Screen, RBAC & Audit Logging**: Auto-generated RSA-2048 self-signed TLS certificates on first boot (HTTPS on `:443` / `:8489`, optional Force-HTTPS redirect, custom PEM cert/key upload), hardened PBKDF2-style 10,000-iteration salted SHA-256 login screen, multi-user Role-Based Access Control (`admin` / `operator` / `viewer`) with self-service callsign registration & admin approval queue, automatic remote/tunnel fresh-install lockout until LAN password setup, CSRF origin protection, exponential-backoff brute-force rate limiting, and a persistent filterable security audit log.
+
+---
+
+## Dashboard Previews
+
+<details>
+<summary><b>Click to view additional dashboard renders (Desktop, Mobile Trio, Time &amp; Weather, Network &amp; IP)</b></summary>
+
+| AllStar Node Dashboard (Desktop) | Responsive Smartphone UI |
+|---|---|
+| ![AllStar Node Desktop Dashboard](docs/images/librenode-dashboard-desktop.png) | ![LibreNode Mobile Responsive Dashboard](docs/images/librenode-dashboard-mobile.png) |
+
+| Time, Weather & Independent Voice Engines | Network & IP (Static → Auto DHCP Fallback) |
+|---|---|
+| ![Time, Weather & Voice Engines](docs/images/librenode-time-weather.png) | ![Network & IP Configuration](docs/images/librenode-network-ip.png) |
+
+</details>
 
 ---
 
@@ -170,6 +192,7 @@ firmware/    Prebuilt Zynq-7020 bitstreams (LibreSDR, PlutoSky R2) & utilization
 sw/          Standalone C daemon, IAX2/EchoLink stack, 7-codec engine, DSP, encrypted vault
 sim/         Verilator FPGA testbench & 7-codec C verification suite
 web/         Offline single-file responsive React dashboard (desktop + smartphone)
+docs/images/ Dashboard showcase renders for README and project documentation
 scripts/     Bitstream builder, on-device installer, SysV init script, release packager
 ```
 
